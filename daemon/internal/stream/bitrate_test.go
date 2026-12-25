@@ -43,7 +43,16 @@ done
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); s.readLoop(ctx) }()
-	defer func() { cancel(); s.conn.Close(); <-done }()
+	defer func() {
+		cancel()
+		s.conn.Close()
+		<-done
+		s.mu.Lock()
+		s.hostStateVersion++
+		s.mu.Unlock()
+		s.hostStateWriteMu.Lock()
+		s.hostStateWriteMu.Unlock()
+	}()
 	dst := s.conn.LocalAddr().(*net.UDPAddr)
 	client.SetReadDeadline(time.Now().Add(time.Second))
 	client.WriteToUDP(append([]byte("IQ01"), make([]byte, 16)...), dst)
