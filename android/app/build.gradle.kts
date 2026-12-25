@@ -37,6 +37,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
             signingConfig = signingConfigs.getByName(if (signingStore.isNullOrBlank()) "debug" else "distribution")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
