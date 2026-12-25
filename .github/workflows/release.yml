@@ -50,7 +50,8 @@ jobs:
             printf %s "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/sign.jks"
             export VISOR_SIGN_STORE="$RUNNER_TEMP/sign.jks"
           fi
-          gradle --no-daemon testDebugUnitTest assembleRelease -Pandroid.injected.build.abi=arm64-v8a
+          gradle --no-daemon --stacktrace --console=plain testDebugUnitTest
+          gradle --no-daemon --stacktrace --console=plain assembleRelease -Pandroid.injected.build.abi=arm64-v8a
           cp app/build/outputs/apk/release/app-release.apk ../Visor-android-arm64.apk
       - uses: actions/upload-artifact@v4
         with:

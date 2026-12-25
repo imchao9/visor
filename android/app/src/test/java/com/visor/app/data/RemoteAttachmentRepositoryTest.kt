@@ -35,6 +35,10 @@ class RemoteAttachmentRepositoryTest {
                 } catch (_: Exception) {
                     break
                 }
+                if (!running.get()) {
+                    runCatching { sock.close() }
+                    break
+                }
                 sock.use { s ->
                     val input = BufferedInputStream(s.getInputStream())
                     val headerBuf = StringBuilder()
@@ -64,6 +68,7 @@ class RemoteAttachmentRepositoryTest {
         return ss to {
             running.set(false)
             runCatching { ss.close() }
+            runCatching { thread.join(2_000) }
         }
     }
 
@@ -183,52 +188,52 @@ class RemoteAttachmentRepositoryTest {
 
             // 1. Online meta & 2-page Markdown fetch
             val metaRes = repo.getMeta(mdTarget).getOrThrow()
-            assertFalse(metaRes.fromCache)
+            assertFalse("metaRes.fromCache", metaRes.fromCache)
             assertEquals("markdown", metaRes.data.previewKind)
             assertEquals("report.md", metaRes.data.name)
 
             val p1 = repo.getTextContent(mdTarget, offset = 0, limit = 1024).getOrThrow()
-            assertFalse(p1.fromCache)
-            assertTrue(p1.data.hasMore)
+            assertFalse("p1.fromCache", p1.fromCache)
+            assertTrue("p1.data.hasMore", p1.data.hasMore)
             assertEquals(mdPart1, p1.data.content)
 
             val p2 = repo.getTextContent(mdTarget, offset = p1.data.nextOffset, limit = 1024).getOrThrow()
-            assertFalse(p2.data.hasMore)
+            assertFalse("p2.data.hasMore", p2.data.hasMore)
             val fullMarkdown = p1.data.content + p2.data.content
             assertEquals(mdPart1 + mdPart2, fullMarkdown)
 
             // Verify VisorMarkdown AST parser handles headings, lists, tables, and code blocks cleanly
             val blocks = parseMarkdownBlocks(fullMarkdown)
-            assertTrue(blocks.any { it is MdBlock.Heading && it.level == 1 })
-            assertTrue(blocks.any { it is MdBlock.ListBlock })
-            assertTrue(blocks.any { it is MdBlock.TableBlock })
-            assertTrue(blocks.any { it is MdBlock.CodeBlock && it.language == "kotlin" })
+            assertTrue("has Heading H1", blocks.any { it is MdBlock.Heading && it.level == 1 })
+            assertTrue("has ListBlock", blocks.any { it is MdBlock.ListBlock })
+            assertTrue("has TableBlock", blocks.any { it is MdBlock.TableBlock })
+            assertTrue("has kotlin CodeBlock", blocks.any { it is MdBlock.CodeBlock && it.language == "kotlin" })
 
             // 2. Binary PDF download & immediate cache hit on second open
             val pdfTarget = AttachmentPreviewTarget(attachmentId = "att_pdf123", name = "spec.pdf", previewKind = "pdf")
             val pdfMeta = repo.getMeta(pdfTarget).getOrThrow().data
             val pdfDl1 = repo.getOrDownloadBinaryFile(pdfTarget, pdfMeta).getOrThrow()
-            assertFalse(pdfDl1.fromCache)
+            assertFalse("pdfDl1.fromCache", pdfDl1.fromCache)
             assertEquals(pdfBytes.size.toLong(), pdfDl1.data.length())
 
             val pdfDl2 = repo.getOrDownloadBinaryFile(pdfTarget, pdfMeta).getOrThrow()
-            assertTrue(pdfDl2.fromCache)
+            assertTrue("pdfDl2.fromCache", pdfDl2.fromCache)
             assertEquals(pdfDl1.data.absolutePath, pdfDl2.data.absolutePath)
 
             // 3. Stop server and verify offline disk cache fallback works for both Markdown & PDF!
             stopServer()
 
             val offlineMeta = repo.getMeta(mdTarget).getOrThrow()
-            assertTrue(offlineMeta.fromCache)
+            assertTrue("offlineMeta.fromCache", offlineMeta.fromCache)
             assertEquals("report.md", offlineMeta.data.name)
 
             val offlineP1 = repo.getTextContent(mdTarget, offset = 0, limit = 1024).getOrThrow()
-            assertTrue(offlineP1.fromCache)
+            assertTrue("offlineP1.fromCache", offlineP1.fromCache)
             assertEquals(mdPart1, offlineP1.data.content)
 
             val offlinePdf = repo.getOrDownloadBinaryFile(pdfTarget, pdfMeta).getOrThrow()
-            assertTrue(offlinePdf.fromCache)
-            assertTrue(offlinePdf.data.exists())
+            assertTrue("offlinePdf.fromCache", offlinePdf.fromCache)
+            assertTrue("offlinePdf.data.exists", offlinePdf.data.exists())
         } finally {
             stopServer()
             cacheDir.deleteRecursively()
