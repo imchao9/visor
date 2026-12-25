@@ -1,0 +1,10 @@
+**
+!go.mod
+!go.sum
+!shared/
+!shared/**
+!server/
+!server/**
+!deploy/
+!deploy/entrypoint.sh
+deploy/.env*

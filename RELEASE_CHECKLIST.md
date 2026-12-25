@@ -1,0 +1,11 @@
+# Visor release checklist
+
+- [ ] Review all distributable files, scan for credentials and private endpoints, and verify the license and icon rights.
+- [ ] Align VERSION.json, Android versionCode and versionName, Cargo version and Go build defaults. Increment the build number before OTA distribution.
+- [ ] Run CI, including Go race tests, Rust tests, Swift compilation, Android tests and a Compose health probe.
+- [ ] Test first launch without a relay, Wi-Fi discovery on UDP 18923, Mac approval and rejection, Tailscale QR, switching relays, revocation and clearing settings. Verify no admin credential is shared. See [regressions](docs/DEFECT_PREVENTION.md).
+- [ ] Check 1180×760 and 900×620 layouts, long input, Chinese IME selection, blur, Escape and both menu bar themes. Check Android keyboard insets, sharing, notification and adaptive launcher masks.
+- [ ] On physical devices test capture permissions, control, voice, transfer, clipboard, mobile data failover and an OTA upgrade signed by the same key.
+- [ ] Set ANDROID_KEYSTORE_BASE64, ANDROID_STORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD for GitHub distribution. Without these the runner uses a temporary debug identity and later installs may require uninstalling the old build.
+- [ ] For local macOS distribution set VISOR_SIGN_IDENTITY to an installed signing identity. CI defaults to ad hoc signing without notarization. Verify the app, daemon and capture signatures before distribution.
+- [ ] Inspect all three release assets and obtain approval before pushing a version tag. The release workflow publishes on v* tags.

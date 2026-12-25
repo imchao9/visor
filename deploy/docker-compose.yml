@@ -1,0 +1,18 @@
+services:
+  relay:
+    build:
+      context: ..
+    restart: unless-stopped
+    environment:
+      VISOR_API_KEY: "${VISOR_API_KEY:-}"
+    ports:
+      - "${VISOR_BIND:-127.0.0.1}:${VISOR_PORT:-8090}:8090"
+    volumes:
+      - state:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  state:

@@ -1,0 +1,14 @@
+{
+  "mac": {
+    "version": "1.0.0",
+    "build": 1
+  },
+  "android": {
+    "version": "1.0.0",
+    "build": 1
+  },
+  "server": {
+    "version": "1.0.0",
+    "build": 1
+  }
+}

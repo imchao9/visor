@@ -1,0 +1,2427 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Visor · 灵镜</title>
+  <style>
+    :root {
+      --bg-canvas: #07080a;
+      --bg-surface: #111318;
+      --bg-elevated: #181b22;
+      --bg-hover: #1f232c;
+      --border-hairline: rgba(255, 255, 255, 0.085);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text-primary: #f5f6f8;
+      --text-secondary: #9399a6;
+      --text-muted: #5d6370;
+      --accent-leica: #e53935;
+      --accent-leica-soft: rgba(229, 57, 53, 0.16);
+      --accent-orange: #e85d2a;
+      --accent-orange-soft: rgba(232, 93, 42, 0.16);
+      --accent-emerald: #22c55e;
+      --accent-emerald-soft: rgba(34, 197, 94, 0.14);
+      --accent-amber: #f59e0b;
+      --accent-amber-soft: rgba(245, 158, 11, 0.14);
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --radius-lg: 18px;
+      --radius-md: 12px;
+      --radius-sm: 9px;
+      --z-base: 1;
+      --z-sticky: 10;
+      --z-floating: 20;
+      --z-dropzone: 30;
+      --z-drawer: 40;
+      --z-modal: 60;
+      --z-fullscreen: 80;
+      --z-toast: 100;
+      --z-lightbox: 120;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background:
+        radial-gradient(900px 420px at 14% -8%, rgba(232, 93, 42, 0.08), transparent 60%),
+        radial-gradient(760px 380px at 88% -12%, rgba(34, 197, 94, 0.06), transparent 62%),
+        var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    .app-shell {
+      position: relative;
+      z-index: var(--z-base);
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    /* Top Header */
+    .topbar {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 22px 10px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: rgba(7, 8, 10, 0.72);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .leica-mark {
+      width: 30px;
+      height: 30px;
+      border-radius: 9px;
+      background: linear-gradient(145deg, #1b1f27, #0e1014);
+      border: 1px solid var(--border-strong);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      flex-shrink: 0;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+    }
+
+    .leica-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent-leica);
+      box-shadow: 0 0 10px rgba(229, 57, 53, 0.75);
+      transition: background 0.25s ease, box-shadow 0.25s ease;
+    }
+
+    .leica-dot.live {
+      background: var(--accent-emerald);
+      box-shadow: 0 0 12px rgba(34, 197, 94, 0.85);
+    }
+
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .brand-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-title {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+    }
+
+    .ver-pill {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.06em;
+      color: var(--text-secondary);
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    /* Buttons */
+    button {
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-primary);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      padding: 7px 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
+      -webkit-app-region: no-drag;
+    }
+
+    button:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+
+    button:active:not(:disabled) {
+      transform: scale(0.98);
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: var(--accent-orange);
+      border-color: rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: #f26835;
+      border-color: rgba(255, 255, 255, 0.24);
+    }
+
+    button.emerald {
+      background: var(--accent-emerald-soft);
+      border-color: rgba(34, 197, 94, 0.45);
+      color: #86efac;
+    }
+
+    button.emerald:hover:not(:disabled) {
+      background: rgba(34, 197, 94, 0.22);
+    }
+
+    button.danger {
+      background: var(--accent-leica-soft);
+      border-color: rgba(229, 57, 53, 0.42);
+      color: #fca5a5;
+    }
+
+    button.ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--text-secondary);
+    }
+
+    button.ghost:hover:not(:disabled) {
+      background: var(--bg-elevated);
+      border-color: var(--border-hairline);
+      color: var(--text-primary);
+    }
+
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.04em;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+    }
+
+    .status-chip .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--text-muted);
+    }
+
+    .status-chip.online {
+      border-color: rgba(34, 197, 94, 0.35);
+      background: var(--accent-emerald-soft);
+      color: #86efac;
+    }
+
+    .status-chip.online .dot {
+      background: var(--accent-emerald);
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.9);
+    }
+
+    .status-chip.warn {
+      border-color: rgba(245, 158, 11, 0.38);
+      background: var(--accent-amber-soft);
+      color: #fcd34d;
+    }
+
+    .status-chip.warn .dot {
+      background: var(--accent-amber);
+    }
+
+    /* Main Scrollable Content */
+    .main-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      overflow-x: hidden;
+      overscroll-behavior: contain;
+      padding: 14px 22px 16px;
+    }
+
+    .main-scroll::-webkit-scrollbar {
+      width: 6px;
+    }
+
+    .main-scroll::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.14);
+      border-radius: 999px;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* Glass Cards */
+    .card {
+      background: linear-gradient(180deg, rgba(22, 25, 33, 0.88), rgba(14, 16, 21, 0.94));
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-lg);
+      padding: 14px 18px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+      min-width: 0;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+
+    .card-title-group {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .card-kicker {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+
+    .card-title {
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+    }
+
+    /* Telemetry Grid */
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .metric-box {
+      background: rgba(7, 8, 10, 0.56);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .metric-box.clickable {
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .metric-box.clickable:hover {
+      border-color: var(--border-strong);
+      background: rgba(24, 27, 34, 0.72);
+    }
+
+    .metric-label {
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .metric-value {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .metric-sub {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .stream-meta-bar {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .meta-pills {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .mini-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border-hairline);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .mini-pill.ok {
+      color: #86efac;
+      border-color: rgba(34, 197, 94, 0.3);
+      background: rgba(34, 197, 94, 0.09);
+    }
+
+    /* Two-column Bento */
+    .bento-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+      gap: 12px;
+      align-items: stretch;
+    }
+
+    /* Extended Display Card */
+    .preset-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .preset-btn {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+      padding: 10px 12px;
+      border-radius: var(--radius-md);
+      background: rgba(7, 8, 10, 0.56);
+      border: 1px solid var(--border-hairline);
+      text-align: left;
+    }
+
+    .preset-btn.active {
+      background: var(--accent-emerald-soft);
+      border-color: rgba(34, 197, 94, 0.52);
+    }
+
+    .preset-btn .p-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .preset-btn .p-res {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-secondary);
+    }
+
+    .vd-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .vd-actions .main-btn {
+      flex: 1;
+      min-width: 170px;
+      padding: 10px 16px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .displays-list {
+      margin-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .disp-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 11px;
+      border-radius: var(--radius-sm);
+      background: rgba(7, 8, 10, 0.5);
+      border: 1px solid var(--border-hairline);
+      font-size: 12px;
+    }
+
+    .disp-item-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .disp-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+    }
+
+    .disp-badge.vd {
+      background: var(--accent-emerald-soft);
+      color: #86efac;
+    }
+
+    .hint-note {
+      margin-top: 12px;
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+
+    /* Permissions & Host Controls */
+    .perm-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .perm-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      border-radius: var(--radius-md);
+      background: rgba(7, 8, 10, 0.52);
+      border: 1px solid var(--border-hairline);
+    }
+
+    .perm-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .perm-name {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .perm-desc {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .perm-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
+
+    .perm-tag.ok {
+      color: #86efac;
+      background: var(--accent-emerald-soft);
+      border: 1px solid rgba(34, 197, 94, 0.32);
+    }
+
+    .host-footer-row {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .switch-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+
+    .switch-label input[type="checkbox"] {
+      accent-color: var(--accent-orange);
+      width: 15px;
+      height: 15px;
+      cursor: pointer;
+    }
+
+    /* Collapsible Logs Card */
+    .logs-card {
+      padding: 14px 18px;
+    }
+
+    .logs-body {
+      margin-top: 12px;
+      display: none;
+    }
+
+    .logs-body.open {
+      display: block;
+    }
+
+    .log-pre {
+      margin: 0;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: #050608;
+      border: 1px solid var(--border-hairline);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.55;
+      color: #b8c0cf;
+      max-height: 220px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      white-space: pre-wrap;
+      word-break: break-all;
+      user-select: text;
+    }
+
+    /* Unpaired Banner */
+    .unpaired-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      border-radius: var(--radius-md);
+      background: var(--accent-amber-soft);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      color: #fde68a;
+      font-size: 12px;
+    }
+
+    .unpaired-banner.show {
+      display: flex;
+    }
+
+    /* Modal Overlay (Strict UI_INTERACTION_RULES compliance) */
+    .modal-bg {
+      position: fixed;
+      inset: 0;
+      z-index: var(--z-modal);
+      background: rgba(0, 0, 0, 0.68);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s ease;
+    }
+
+    .modal-bg.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .modal {
+      width: min(440px, 90vw);
+      max-height: min(82vh, 580px);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      background: #12151c;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      padding: 20px 22px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .modal-title {
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .field label {
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .field input {
+      min-width: 0;
+      width: 100%;
+      max-width: 100%;
+      max-height: 44px;
+      padding: 9px 12px;
+      border-radius: var(--radius-sm);
+      background: #090b0f;
+      border: 1px solid var(--border-hairline);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+      user-select: text;
+    }
+
+    .field input:focus {
+      border-color: var(--accent-orange);
+    }
+
+    .modal-foot {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    /* Phone Bind QR + Authorized Devices Modal */
+    .bind-modal {
+      width: min(680px, 92vw);
+      max-height: min(82vh, 580px);
+    }
+
+    .bind-grid {
+      display: grid;
+      grid-template-columns: 248px minmax(0, 1fr);
+      gap: 18px;
+      align-items: stretch;
+    }
+
+    .qr-panel {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      padding: 16px;
+      border-radius: var(--radius-md);
+      background: rgba(7, 8, 10, 0.65);
+      border: 1px solid var(--border-hairline);
+    }
+
+    .qr-frame {
+      width: 196px;
+      height: 196px;
+      padding: 8px;
+      border-radius: 14px;
+      background: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+
+    .qr-frame svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .bind-code-box {
+      width: 100%;
+      text-align: center;
+      padding: 9px 10px;
+      border-radius: var(--radius-sm);
+      background: #0d1016;
+      border: 1px solid var(--border-strong);
+      cursor: pointer;
+    }
+
+    .bind-code-box:hover {
+      border-color: var(--accent-orange);
+    }
+
+    .bind-code-val {
+      font-family: var(--font-mono);
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: 0.18em;
+      color: var(--text-primary);
+    }
+
+    .bind-code-meta {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      margin-top: 3px;
+    }
+
+    .devices-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .devices-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 290px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+
+    .device-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: rgba(7, 8, 10, 0.56);
+      border: 1px solid var(--border-hairline);
+    }
+
+    .device-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .device-name {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .device-time {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    @media (max-width: 660px) {
+      .bind-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* Non-blocking Top-Center Toast */
+    .toast {
+      position: fixed;
+      top: 16px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-10px);
+      z-index: var(--z-toast);
+      pointer-events: none;
+      opacity: 0;
+      padding: 8px 16px;
+      border-radius: 999px;
+      background: rgba(18, 21, 28, 0.94);
+      border: 1px solid var(--border-strong);
+      color: var(--text-primary);
+      font-size: 12px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    @media (max-width: 960px) {
+      .telemetry-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .bento-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* Cross-Device Transfer & Clipboard Obsidian Modules */
+    .drop-overlay {
+      position: fixed;
+      inset: 14px;
+      z-index: var(--z-dropzone);
+      pointer-events: none;
+      opacity: 0;
+      transform: scale(0.985);
+      border-radius: 20px;
+      border: 1.5px dashed rgba(232, 93, 42, 0.85);
+      background: rgba(11, 13, 18, 0.88);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      transition: opacity 0.16s ease, transform 0.16s ease;
+    }
+
+    .drop-overlay.active {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    .drop-overlay-badge {
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: var(--accent-orange-soft);
+      border: 1px solid rgba(232, 93, 42, 0.55);
+      color: #fdba74;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+    }
+
+    .drop-overlay-title {
+      font-size: 20px;
+      font-weight: 600;
+      color: var(--text-primary);
+      letter-spacing: -0.02em;
+    }
+
+    .drop-overlay-sub {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .drop-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius-md);
+      border: 1px dashed var(--border-strong);
+      background: rgba(7, 8, 10, 0.52);
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .drop-bar:hover {
+      border-color: rgba(232, 93, 42, 0.6);
+      background: rgba(232, 93, 42, 0.06);
+    }
+
+    .drop-bar-text {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .drop-bar-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .drop-bar-sub {
+      font-size: 11px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .mini-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .mini-toolbar button {
+      padding: 5px 10px;
+      font-size: 11px;
+    }
+
+    .xfer-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: 184px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+
+    .xfer-list::-webkit-scrollbar {
+      width: 5px;
+    }
+
+    .xfer-list::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.12);
+      border-radius: 999px;
+    }
+
+    .xfer-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: rgba(7, 8, 10, 0.56);
+      border: 1px solid var(--border-hairline);
+    }
+
+    .xfer-main {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .xfer-title-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .xfer-dir {
+      flex-shrink: 0;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+    }
+
+    .xfer-dir.in {
+      background: var(--accent-emerald-soft);
+      border-color: rgba(34, 197, 94, 0.35);
+      color: #86efac;
+    }
+
+    .xfer-dir.out {
+      background: var(--accent-orange-soft);
+      border-color: rgba(232, 93, 42, 0.38);
+      color: #fdba74;
+    }
+
+    .xfer-name {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .xfer-sub {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .xfer-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .xfer-actions button {
+      padding: 4px 8px;
+      font-size: 11px;
+    }
+
+    .clip-compose {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .clip-compose input {
+      flex: 1;
+      min-width: 0;
+      max-width: 100%;
+      max-height: 36px;
+      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      background: rgba(7, 8, 10, 0.72);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+
+    .clip-compose input:focus {
+      border-color: rgba(232, 93, 42, 0.65);
+    }
+
+    .clip-preview {
+      font-size: 12px;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      user-select: text;
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="leica-mark" aria-hidden="true">
+          <span id="brandDot" class="leica-dot"></span>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <span class="brand-title">Visor · 灵镜</span>
+            <span id="verPill" class="ver-pill">HOST</span>
+          </div>
+          <span id="hostSubtitle" class="brand-sub">正在检测本机宿主机状态…</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="daemonChip" class="status-chip">
+          <span class="dot"></span>
+          <span id="daemonChipText">检测中</span>
+        </span>
+        <button id="btnOpenBind" type="button" class="primary">连接手机 · 扫码</button>
+        <button id="btnDaemonToggle" type="button">重启守护</button>
+      </div>
+    </header>
+
+    <main class="main-scroll">
+      <div class="container">
+        <div id="unpairedBanner" class="unpaired-banner">
+          <span>本机尚未注册云端身份，点击「连接手机 · 扫码」将自动为本机分配独立隔离身份，无需手填 API Key。</span>
+          <button id="btnBannerPair" type="button" class="primary">一键生成连接码</button>
+        </div>
+
+        <!-- Live Stream Telemetry Card -->
+        <section class="card" aria-label="实时串流遥测">
+          <div class="card-head">
+            <div class="card-title-group">
+              <span class="card-kicker">LIVE STREAM TELEMETRY</span>
+              <span class="card-title" id="streamHeadline">局域网 4K60 宿主机待命中</span>
+            </div>
+            <span id="streamStatusChip" class="status-chip">
+              <span class="dot"></span>
+              <span id="streamStatusText">STANDBY</span>
+            </span>
+          </div>
+
+          <div class="telemetry-grid">
+            <div class="metric-box">
+              <span class="metric-label">画质与编码</span>
+              <span class="metric-value" id="mCodec">HEVC · 4K</span>
+              <span class="metric-sub" id="mRes">待连接自适应</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">帧率与码率</span>
+              <span class="metric-value" id="mRate">60 FPS</span>
+              <span class="metric-sub" id="mBitrate">空闲 0 Mbps</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">当前投屏画面</span>
+              <span class="metric-value" id="mTarget">Mac 主屏</span>
+              <span class="metric-sub" id="mFrontApp">手机抽屉可一键切扩展屏</span>
+            </div>
+            <div class="metric-box clickable" id="lanCopyBox" title="点击复制局域网直连地址">
+              <span class="metric-label">局域网直连地址（点击复制）</span>
+              <span class="metric-value" id="mLan">--</span>
+              <span class="metric-sub" id="mPeer">尚无手机连接</span>
+            </div>
+          </div>
+
+          <div class="stream-meta-bar">
+            <div class="meta-pills">
+              <span id="pillAudio" class="mini-pill">系统音频 · 待机</span>
+              <span id="pillMic" class="mini-pill">麦克风回传 · 检测中</span>
+              <span id="pillVdSync" class="mini-pill">光标归位 · 已开启</span>
+            </div>
+            <span id="lastSyncText" style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted);">--</span>
+          </div>
+        </section>
+
+        <!-- Two-Column Bento: Cross-Device Transfer + Bidirectional Clipboard (Above the Fold) -->
+        <div class="bento-grid">
+          <section class="card" aria-label="跨端文件快传">
+            <div class="card-head">
+              <div class="card-title-group">
+                <span class="card-kicker">AIRDROP-CLASS FILE TRANSFER</span>
+                <span class="card-title">跨端快传 · 拖放与右键直发</span>
+              </div>
+              <button id="btnRefreshTransfers" type="button" class="ghost">刷新</button>
+            </div>
+
+            <div class="drop-bar">
+              <div class="drop-bar-text">
+                <span class="drop-bar-title">拖入图片 / 视频 / 文件到窗口任意位置即刻发送</span>
+                <span class="drop-bar-sub">局域网满速直传 · 5G 自动云端中转（单文件 200MB）</span>
+              </div>
+              <button id="btnPickSendFiles" type="button" class="primary" style="flex-shrink:0;">选文件发送</button>
+            </div>
+
+            <div class="mini-toolbar">
+              <button id="btnHandoff" type="button">甩到手机 (⌥⌘S)</button>
+              <button id="btnOpenDownloads" type="button">打开接收目录</button>
+              <button id="btnFinderAction" type="button">安装访达右键发送</button>
+              <span id="finderActionHint" style="font-size:11px;color:var(--text-muted);margin-left:auto;">手机发来的单图自动入剪贴板</span>
+            </div>
+
+            <div id="transferList" class="xfer-list">
+              <div class="xfer-row"><span style="color:var(--text-muted);font-size:12px;">暂无传输记录，把文件拖进窗口或在访达右键即可发送。</span></div>
+            </div>
+          </section>
+
+          <section class="card" aria-label="跨端剪贴板同步">
+            <div class="card-head">
+              <div class="card-title-group">
+                <span class="card-kicker">BIDIRECTIONAL CLIPBOARD</span>
+                <span class="card-title">跨端剪贴板（文本 &amp; 截图）</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <button id="btnPushLocalClip" type="button" class="ghost">同步本机</button>
+                <button id="btnRefreshClip" type="button" class="ghost">刷新</button>
+              </div>
+            </div>
+
+            <div class="clip-compose">
+              <input id="inClipText" type="text" placeholder="输入文本按回车推到手机剪贴板…" autocomplete="off" />
+              <button id="btnSendClipText" type="button" class="primary" style="flex-shrink:0;">推到手机</button>
+            </div>
+
+            <div id="clipboardList" class="xfer-list">
+              <div class="xfer-row"><span style="color:var(--text-muted);font-size:12px;">Mac 剪贴板变化会自动同步，手机复制也会实时出现在这里。</span></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Two-Column Bento: Virtual Display + System Permissions -->
+        <div class="bento-grid">
+          <section class="card" aria-label="独立扩展屏">
+            <div class="card-head">
+              <div class="card-title-group">
+                <span class="card-kicker">VIRTUAL EXTENDED DISPLAY</span>
+                <span class="card-title">独立扩展屏</span>
+              </div>
+              <span id="vdChip" class="status-chip">
+                <span class="dot"></span>
+                <span id="vdChipText">未启用</span>
+              </span>
+            </div>
+
+            <div class="preset-row" id="vdPresetRow">
+              <button type="button" class="preset-btn active" data-spec="3840x2160@2">
+                <span class="p-title">真 4K Retina</span>
+                <span class="p-res">3840×2160 · 120Hz</span>
+              </button>
+              <button type="button" class="preset-btn" data-spec="3200x1440@2">
+                <span class="p-title">手机超宽横屏</span>
+                <span class="p-res">3200×1440 · 20:9</span>
+              </button>
+              <button type="button" class="preset-btn" data-spec="2160x2700@2">
+                <span class="p-title">4K 竖屏办公</span>
+                <span class="p-res">2160×2700 HiDPI</span>
+              </button>
+            </div>
+
+            <div class="vd-actions">
+              <button id="btnVdToggle" type="button" class="primary main-btn">开启独立扩展屏</button>
+              <button id="btnOpenDisplays" type="button">排列显示器</button>
+            </div>
+
+            <div class="displays-list" id="displaysList"></div>
+
+            <div class="hint-note">
+              开启后 macOS 会生成一块真实虚拟副屏，可将文档、终端、聊天窗拖到副屏，Mac 主屏照常独立办公；手机端滚动扩展屏时鼠标会自动归位主屏。
+            </div>
+          </section>
+
+          <section class="card" aria-label="系统权限与常驻设置">
+            <div class="card-head">
+              <div class="card-title-group">
+                <span class="card-kicker">HOST PERMISSIONS &amp; HEALTH</span>
+                <span class="card-title">权限自检与后台常驻</span>
+              </div>
+              <button id="btnRefreshNow" type="button" class="ghost">刷新检测</button>
+            </div>
+
+            <div class="perm-list">
+              <div class="perm-row">
+                <div class="perm-info">
+                  <span class="perm-name">屏幕录制（Screen Recording）</span>
+                  <span class="perm-desc">4K60 ScreenCaptureKit 桌面与扩展屏采集</span>
+                </div>
+                <span id="permScreenBadge" class="perm-tag">检测中</span>
+              </div>
+
+              <div class="perm-row">
+                <div class="perm-info">
+                  <span class="perm-name">辅助功能（Accessibility）</span>
+                  <span class="perm-desc">手机触控点击、滚轮、快捷键与光标归位</span>
+                </div>
+                <span id="permAxBadge" class="perm-tag">检测中</span>
+              </div>
+
+              <div class="perm-row">
+                <div class="perm-info">
+                  <span class="perm-name">虚拟麦克风桥接（Loopback）</span>
+                  <span class="perm-desc">手机语音直连 Mac / Skydive（BlackHole 等）</span>
+                </div>
+                <span id="permMicBadge" class="perm-tag">检测中</span>
+              </div>
+            </div>
+
+            <div class="host-footer-row">
+              <label class="switch-label">
+                <input id="chkAutostart" type="checkbox" />
+                <span>登录 macOS 时静默后台启动</span>
+              </label>
+              <button id="btnCopyDiag" type="button">复制诊断摘要</button>
+            </div>
+
+            <div class="hint-note">
+              点击窗口左上角红色关闭按钮会自动转入后台常驻，不会中断手机连接；彻底退出请按 ⌘Q。
+            </div>
+          </section>
+        </div>
+
+        <!-- Collapsible Logs Panel -->
+        <section class="card logs-card" aria-label="守护进程日志">
+          <div class="card-head" style="margin-bottom:0;">
+            <div class="card-title-group">
+              <span class="card-kicker">DAEMON DIAGNOSTIC LOGS</span>
+              <span class="card-title" style="font-size:13px;">运行日志（默认折叠）</span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button id="btnToggleLogs" type="button" class="ghost">展开日志</button>
+            </div>
+          </div>
+          <div id="logsBody" class="logs-body">
+            <pre id="logPre" class="log-pre">暂无日志</pre>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Phone Pairing Modal (QR Code + 6-Digit Bind Code + Authorized Devices) -->
+  <div id="bindModalBg" class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="bindModalTitle">
+    <div class="modal bind-modal">
+      <div class="modal-head">
+        <div>
+          <div id="bindModalTitle" class="modal-title">连接新手机</div>
+          <div style="font-size:11px;color:var(--text-secondary);margin-top:2px;">同一网络可直接配对，跨网可选择 Tailscale 或自建中继</div>
+        </div>
+        <button id="btnCloseBind" type="button" class="ghost">关闭</button>
+      </div>
+      <div class="bind-grid">
+        <div class="qr-panel">
+          <div id="bindQrFrame" class="qr-frame">
+            <span style="color:#5d6370;font-size:12px;">正在生成二维码…</span>
+          </div>
+          <div id="bindCodeBox" class="bind-code-box" title="点击复制 6 位匹配码">
+            <div id="bindCodeVal" class="bind-code-val">------</div>
+            <div id="bindCodeMeta" class="bind-code-meta">6 位一次性匹配码</div>
+          </div>
+          <label><input type="checkbox" id="tailDirect"> Tailscale 直连</label>
+          <button id="btnRefreshBindCode" type="button" style="width:100%;">刷新二维码与匹配码</button>
+        </div>
+        <div class="devices-panel">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="font-size:13px;font-weight:600;">中继授权的手机</span>
+            <button id="btnRefreshClients" type="button" class="ghost" style="padding:4px 8px;">刷新</button>
+          </div>
+          <div id="bindDevicesList" class="devices-list">
+            <div class="device-row"><span style="color:var(--text-muted);font-size:12px;">正在加载…</span></div>
+          </div>
+          <div class="hint-note" style="margin-top:auto;">
+            手机扫描直连码后，在 Mac 上允许配对。配置中继后也可输入 6 位匹配码。
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button id="btnOpenPair" type="button" class="ghost" style="font-size:11px;padding:4px 8px;">中继设置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Compact Pairing Modal -->
+  <div id="pairModalBg" class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="pairModalTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <span id="pairModalTitle" class="modal-title">宿主机节点配对</span>
+        <button id="btnClosePair" type="button" class="ghost">关闭</button>
+      </div>
+      <div class="field">
+        <label for="inServer">服务器地址</label>
+        <input id="inServer" type="text" value="" placeholder="留空使用直连" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="inCode">6 位数字配对码（自动注册时留空）</label>
+        <input id="inCode" type="text" maxlength="6" placeholder="例如 482910" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="inName">宿主机名称</label>
+        <input id="inName" type="text" value="主力Mac" autocomplete="off" />
+      </div>
+      <div class="modal-foot">
+        <button id="btnCancelPair" type="button">取消</button>
+        <button id="btnSubmitPair" type="button" class="primary">开始配对并启动</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="dropOverlay" class="drop-overlay" aria-hidden="true">
+    <span class="drop-overlay-badge">INSTANT DROP · 局域网满速 / 5G 云中转</span>
+    <div id="dropOverlayTitle" class="drop-overlay-title">松手即可发送到手机</div>
+    <div class="drop-overlay-sub">支持图片、视频及任意文件（单文件最高 200MB）</div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const pendingIpc = new Map();
+      let ipcSeq = 0;
+      let windowVisible = true;
+      let logsExpanded = false;
+      let selectedVdSpec = '3840x2160@2';
+      let lastOverview = null;
+      let pollTimer = null;
+      let pollInFlight = false;
+      let lastCompositionEndAt = 0;
+      let toastTimer = null;
+      let bindExpiresAt = 0;
+      let bindCountdownTimer = null;
+      let currentBindCode = '';
+
+      window.__visorIpcCallback = function (reply) {
+        if (!reply || !reply.id) return;
+        const entry = pendingIpc.get(reply.id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        pendingIpc.delete(reply.id);
+        if (reply.ok) entry.resolve(reply.data);
+        else entry.reject(new Error(reply.error || 'IPC 请求失败'));
+      };
+
+      window.__visorSetWindowVisible = function (visible) {
+        windowVisible = !!visible;
+        if (windowVisible && !document.hidden) {
+          refreshOverview(true);
+        }
+      };
+
+      function ipcCall(cmd, payload, timeoutMs) {
+        const ms = timeoutMs || 8000;
+        return new Promise((resolve, reject) => {
+          if (!window.ipc || typeof window.ipc.postMessage !== 'function') {
+            reject(new Error('IPC 通道未就绪'));
+            return;
+          }
+          const id = 'ipc_' + (++ipcSeq);
+          const timer = setTimeout(() => {
+            pendingIpc.delete(id);
+            reject(new Error('请求超时: ' + cmd));
+          }, ms);
+          pendingIpc.set(id, { resolve, reject, timer });
+          window.ipc.postMessage(JSON.stringify({ id, cmd, payload: payload || {} }));
+        });
+      }
+
+      function showToast(msg) {
+        const el = document.getElementById('toast');
+        if (!el) return;
+        el.textContent = msg;
+        el.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
+      }
+
+      function handleImeEnter(el, onConfirm) {
+        if (!el) return;
+        el.addEventListener('compositionend', () => {
+          lastCompositionEndAt = Date.now();
+        });
+        el.addEventListener('keydown', (e) => {
+          if (e.key !== 'Enter') return;
+          if (e.isComposing || e.keyCode === 229 || (Date.now() - lastCompositionEndAt) < 60) {
+            return;
+          }
+          e.preventDefault();
+          onConfirm();
+        });
+      }
+
+      function setText(id, val) {
+        const el = document.getElementById(id);
+        if (el && el.textContent !== val) el.textContent = val;
+      }
+
+      function renderPermBadge(elId, granted, pane, fixLabel) {
+        const el = document.getElementById(elId);
+        if (!el) return;
+        const desiredState = granted ? 'ok' : 'fix';
+        if (el.dataset.state === desiredState) return;
+        el.dataset.state = desiredState;
+        if (granted) {
+          el.className = 'perm-tag ok';
+          el.textContent = '已授权';
+          el.onclick = null;
+          el.style.cursor = 'default';
+        } else {
+          el.className = 'perm-tag';
+          el.style.cursor = 'pointer';
+          el.style.color = '#fcd34d';
+          el.style.background = 'rgba(245, 158, 11, 0.14)';
+          el.style.border = '1px solid rgba(245, 158, 11, 0.42)';
+          el.textContent = fixLabel || '去授权 →';
+          el.onclick = () => openSettings(pane);
+        }
+      }
+
+      async function openSettings(pane) {
+        try {
+          await ipcCall('open_system_settings', { pane });
+          showToast('已打开 macOS 系统设置');
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+
+      function renderDisplays(displays, pcVdId) {
+        const host = document.getElementById('displaysList');
+        if (!host) return;
+        const list = Array.isArray(displays) ? displays : [];
+        const sig = JSON.stringify(list) + '|' + pcVdId;
+        if (host.dataset.sig === sig) return;
+        host.dataset.sig = sig;
+        host.textContent = '';
+        if (list.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'disp-item';
+          empty.textContent = '未检测到可用显示器（请检查屏幕录制权限）';
+          host.appendChild(empty);
+          return;
+        }
+        list.forEach((d) => {
+          const row = document.createElement('div');
+          row.className = 'disp-item';
+          const left = document.createElement('div');
+          left.className = 'disp-item-left';
+          const badge = document.createElement('span');
+          const isVirtual = (pcVdId > 0 && d.display_id === pcVdId) || (d.name && d.name.indexOf('Visor') !== -1);
+          badge.className = 'disp-badge' + (isVirtual ? ' vd' : '');
+          badge.textContent = isVirtual ? ('虚拟扩展 #' + d.index) : (d.index === 1 ? '主屏 #1' : ('外接屏 #' + d.index));
+          const name = document.createElement('span');
+          name.textContent = d.name || (isVirtual ? 'Visor 虚拟扩展屏' : 'Mac 显示器');
+          left.appendChild(badge);
+          left.appendChild(name);
+
+          const right = document.createElement('span');
+          right.style.fontFamily = 'var(--font-mono)';
+          right.style.fontSize = '11px';
+          right.style.color = 'var(--text-secondary)';
+          right.textContent = Math.round(d.width) + '×' + Math.round(d.height);
+          row.appendChild(left);
+          row.appendChild(right);
+          host.appendChild(row);
+        });
+      }
+
+      function renderOverview(data) {
+        lastOverview = data;
+        const cfg = data.config || {};
+        const st = data.stream || {};
+        const pcVd = data.pc_virtual_display || {};
+        const perms = data.permissions || {};
+
+        setText('verPill', data.app_version_display || 'v1.0.0');
+        const hostName = cfg.name || '未命名 Mac';
+        const nodeId = cfg.node_id ? (' · ' + cfg.node_id) : '';
+        setText('hostSubtitle', hostName + nodeId);
+
+        const banner = document.getElementById('unpairedBanner');
+        if (banner) banner.classList.toggle('show', !data.paired);
+
+        // Daemon chip
+        const daemonChip = document.getElementById('daemonChip');
+        if (daemonChip) {
+          daemonChip.className = 'status-chip ' + (data.daemon_running ? 'online' : 'warn');
+        }
+        setText('daemonChipText', data.daemon_running ? '守护在线' : '守护未运行');
+
+        // Live Stream Hero
+        const live = !!st.streaming;
+        const brandDot = document.getElementById('brandDot');
+        if (brandDot) brandDot.classList.toggle('live', live);
+        const sChip = document.getElementById('streamStatusChip');
+        if (sChip) sChip.className = 'status-chip ' + (live ? 'online' : '');
+        setText('streamStatusText', live ? 'LIVE 串流中' : 'STANDBY');
+        setText('streamHeadline', live ? '手机已直连 · 实时画面推送中' : '局域网 4K60 宿主机待命中');
+
+        if (live) {
+          const codecLabel = (st.codec || 'hevc').toUpperCase();
+          setText('mCodec', codecLabel);
+          setText('mRes', (st.width && st.height) ? (st.width + '×' + st.height) : '自适应分辨率');
+          setText('mRate', (st.fps || 60) + ' FPS');
+          const mbps = st.bitrate_kbps ? (st.bitrate_kbps / 1000).toFixed(1) + ' Mbps' : '--';
+          setText('mBitrate', '目标码率 ' + mbps);
+          setText('mTarget', st.virtual_display ? ('独立扩展屏 #' + (st.display_index || 2)) : ('Mac 主屏 #' + (st.display_index || 1)));
+          setText('mFrontApp', st.front_app ? ('前台应用: ' + st.front_app) : '光标归位护栏生效');
+          setText('mPeer', '已连接: ' + (st.peer || '局域网设备'));
+        } else {
+          setText('mCodec', 'HEVC / H.264');
+          setText('mRes', '4K60 硬件编码就绪');
+          setText('mRate', '60 FPS');
+          setText('mBitrate', '空闲 0 Mbps');
+          setText('mTarget', pcVd.active ? '独立扩展屏就绪' : 'Mac 主屏');
+          setText('mFrontApp', '打开手机 Visor 自动发现直连');
+          setText('mPeer', '等待手机连接…');
+        }
+
+        const addrs = Array.isArray(st.lan_addrs) ? st.lan_addrs : [];
+        const primaryLan = addrs.length > 0 ? addrs[0] : (st.udp_port ? ('端口 ' + st.udp_port) : '待守护启动');
+        setText('mLan', primaryLan);
+
+        const pAudio = document.getElementById('pillAudio');
+        if (pAudio) {
+          pAudio.className = 'mini-pill' + (live && st.audio_active ? ' ok' : '');
+          pAudio.textContent = live && st.audio_active ? '系统音频 · 推送中' : '系统音频 · 待机';
+        }
+        const pMic = document.getElementById('pillMic');
+        if (pMic) {
+          pMic.className = 'mini-pill' + (perms.mic_bridge ? ' ok' : '');
+          pMic.textContent = st.mic_active ? '麦克风回传 · 通话中' : (perms.mic_bridge ? '麦克风桥接 · 就绪' : '麦克风桥接 · 未装虚拟声卡');
+        }
+
+        // Virtual Display card
+        const anyVdActive = !!pcVd.active || (live && !!st.virtual_display);
+        const vdChip = document.getElementById('vdChip');
+        if (vdChip) vdChip.className = 'status-chip' + (anyVdActive ? ' online' : '');
+        setText('vdChipText', pcVd.active ? ('PC 已开启 · ID ' + pcVd.display_id) : (live && st.virtual_display ? '手机已开启' : '未启用'));
+
+        const btnVd = document.getElementById('btnVdToggle');
+        if (btnVd && !btnVd.dataset.busy) {
+          if (pcVd.active) {
+            btnVd.className = 'danger main-btn';
+            btnVd.textContent = '关闭独立扩展屏';
+          } else {
+            btnVd.className = 'primary main-btn';
+            btnVd.textContent = '开启独立扩展屏';
+          }
+        }
+        if (pcVd.active && pcVd.spec) {
+          selectedVdSpec = pcVd.spec;
+          syncPresetSelection();
+        }
+        renderDisplays(data.displays, pcVd.display_id || 0);
+
+        // Permissions
+        renderPermBadge('permScreenBadge', !!perms.screen_recording, 'screen', '去授权 →');
+        renderPermBadge('permAxBadge', !!perms.accessibility, 'accessibility', '去授权 →');
+        renderPermBadge('permMicBadge', !!perms.mic_bridge, 'sound', '声音设置');
+
+        // Autostart checkbox (sync in-place without destroying focus)
+        const chk = document.getElementById('chkAutostart');
+        if (chk && !chk.dataset.busy && chk.checked !== !!data.autostart) {
+          chk.checked = !!data.autostart;
+        }
+
+        // Finder Quick Action button state
+        const btnFinder = document.getElementById('btnFinderAction');
+        if (btnFinder && !btnFinder.dataset.busy) {
+          if (data.finder_quick_action) {
+            btnFinder.className = 'emerald';
+            btnFinder.textContent = '✓ 访达右键已就绪';
+          } else {
+            btnFinder.className = '';
+            btnFinder.textContent = '安装访达右键发送';
+          }
+        }
+
+        // Logs
+        if (logsExpanded && typeof data.logs === 'string') {
+          const pre = document.getElementById('logPre');
+          if (pre) pre.textContent = data.logs || '暂无日志';
+        }
+
+        const now = new Date();
+        setText('lastSyncText', '同步于 ' + now.toTimeString().slice(0, 8));
+      }
+
+      function syncPresetSelection() {
+        document.querySelectorAll('#vdPresetRow .preset-btn').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.spec === selectedVdSpec);
+        });
+      }
+
+      async function refreshOverview(force) {
+        if (!force && !windowVisible) return;
+        if (pollInFlight) return;
+        pollInFlight = true;
+        try {
+          const data = await ipcCall('host_overview', { include_logs: logsExpanded }, 6000);
+          renderOverview(data);
+        } catch (err) {
+          setText('hostSubtitle', '状态同步失败: ' + err.message);
+        } finally {
+          pollInFlight = false;
+        }
+      }
+
+      async function toggleVirtualDisplay() {
+        const btn = document.getElementById('btnVdToggle');
+        if (!btn || btn.dataset.busy) return;
+        const currentlyActive = !!(lastOverview && lastOverview.pc_virtual_display && lastOverview.pc_virtual_display.active);
+        btn.dataset.busy = '1';
+        btn.disabled = true;
+        btn.textContent = currentlyActive ? '正在关闭…' : '正在创建扩展屏…';
+        try {
+          const res = await ipcCall('virtual_display_toggle', {
+            enable: !currentlyActive,
+            spec: selectedVdSpec,
+          }, 8000);
+          showToast(res.active ? '独立扩展屏已开启，可把窗口拖到副屏' : '独立扩展屏已关闭');
+          await refreshOverview(true);
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          delete btn.dataset.busy;
+          btn.disabled = false;
+          if (lastOverview) renderOverview(lastOverview);
+        }
+      }
+
+      function formatEpochShort(sec) {
+        if (!sec) return '刚刚';
+        const diff = Math.max(0, Math.floor(Date.now() / 1000) - sec);
+        if (diff < 60) return '刚刚活跃';
+        if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
+        if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
+        return Math.floor(diff / 86400) + ' 天前';
+      }
+
+      function updateBindCountdown() {
+        const meta = document.getElementById('bindCodeMeta');
+        if (!meta) return;
+        if (!bindExpiresAt) {
+          meta.textContent = '6 位一次性匹配码';
+          return;
+        }
+        const rem = Math.max(0, bindExpiresAt - Math.floor(Date.now() / 1000));
+        if (rem <= 0) {
+          meta.textContent = '已过期，请点击下方刷新';
+          return;
+        }
+        const m = Math.floor(rem / 60);
+        const s = String(rem % 60).padStart(2, '0');
+        meta.textContent = '有效期剩余 ' + m + ':' + s + ' · 点击复制';
+      }
+
+      async function refreshBindCode(settings = {}) {
+        const qrEl = document.getElementById('bindQrFrame');
+        const codeEl = document.getElementById('bindCodeVal');
+        if (codeEl) codeEl.textContent = '…';
+        try {
+          const data = await ipcCall('bind_code_create', { ...settings, tailscale: document.getElementById('tailDirect').checked }, 10000);
+          document.getElementById('bindCodeBox').hidden = !!data.direct;
+          document.getElementById('tailDirect').parentElement.hidden = !data.direct;
+          currentBindCode = data.code || '';
+          bindExpiresAt = data.expires_at || 0;
+          if (codeEl) {
+            codeEl.textContent = currentBindCode.length === 6
+              ? (currentBindCode.slice(0, 3) + ' ' + currentBindCode.slice(3))
+              : (currentBindCode || '------');
+          }
+          if (qrEl) {
+            if (data.qr_svg) {
+              qrEl.innerHTML = data.qr_svg;
+            } else {
+              qrEl.textContent = data.direct ? '未找到可用地址，请检查网络并刷新' : '请使用下方 6 位匹配码';
+            }
+          }
+          updateBindCountdown();
+          clearInterval(bindCountdownTimer);
+          bindCountdownTimer = setInterval(updateBindCountdown, 1000);
+          refreshOverview(true);
+        } catch (err) {
+          if (codeEl) codeEl.textContent = '------';
+          if (qrEl) qrEl.textContent = err.message;
+          showToast(err.message);
+        }
+      }
+
+      async function refreshBindClients() {
+        const listEl = document.getElementById('bindDevicesList');
+        if (!listEl) return;
+        try {
+          const data = await ipcCall('bind_clients_list', {}, 8000);
+          const clients = Array.isArray(data && data.clients) ? data.clients : [];
+          listEl.textContent = '';
+          if (clients.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'device-row';
+            empty.innerHTML = '<span style="color:var(--text-muted);font-size:12px;">暂无中继授权记录。直连设备由本机确认。</span>';
+            listEl.appendChild(empty);
+            return;
+          }
+          clients.forEach((c) => {
+            const row = document.createElement('div');
+            row.className = 'device-row';
+            const meta = document.createElement('div');
+            meta.className = 'device-meta';
+            const name = document.createElement('span');
+            name.className = 'device-name';
+            name.textContent = c.client_name || '手机设备';
+            const time = document.createElement('span');
+            time.className = 'device-time';
+            time.textContent = formatEpochShort(c.last_seen_at || c.created_at);
+            meta.appendChild(name);
+            meta.appendChild(time);
+
+            const revBtn = document.createElement('button');
+            revBtn.type = 'button';
+            revBtn.className = 'danger';
+            revBtn.style.padding = '5px 10px';
+            revBtn.textContent = '移除';
+            revBtn.onclick = async () => {
+              revBtn.disabled = true;
+              try {
+                await ipcCall('bind_client_revoke', { id: c.id }, 8000);
+                showToast('已移除授权: ' + (c.client_name || '手机设备'));
+                await refreshBindClients();
+              } catch (err) {
+                revBtn.disabled = false;
+                showToast(err.message);
+              }
+            };
+            row.appendChild(meta);
+            row.appendChild(revBtn);
+            listEl.appendChild(row);
+          });
+        } catch (err) {
+          listEl.textContent = '';
+          const row = document.createElement('div');
+          row.className = 'device-row';
+          row.textContent = err.message;
+          listEl.appendChild(row);
+        }
+      }
+
+      function openBindModal() {
+        const bg = document.getElementById('bindModalBg');
+        if (!bg) return;
+        bg.classList.add('open');
+        refreshBindCode();
+        refreshBindClients();
+      }
+
+      function closeBindModal() {
+        const bg = document.getElementById('bindModalBg');
+        if (bg) bg.classList.remove('open');
+        clearInterval(bindCountdownTimer);
+      }
+
+      function openPairModal() {
+        closeBindModal();
+        const bg = document.getElementById('pairModalBg');
+        if (!bg) return;
+        if (lastOverview && lastOverview.config) {
+          const c = lastOverview.config;
+          document.getElementById('inServer').value = c.server_url;
+          if (c.name) document.getElementById('inName').value = c.name;
+        }
+        document.getElementById('inCode').value = '';
+        bg.classList.add('open');
+        setTimeout(() => document.getElementById('inServer').focus(), 40);
+      }
+
+      function closePairModal() {
+        const bg = document.getElementById('pairModalBg');
+        if (bg) bg.classList.remove('open');
+      }
+
+      async function submitPair() {
+        const btn = document.getElementById('btnSubmitPair');
+        const server = document.getElementById('inServer').value.trim();
+        const code = document.getElementById('inCode').value.trim();
+        const name = document.getElementById('inName').value.trim() || '主力Mac';
+        if (!code) {
+          closePairModal();
+          document.getElementById('bindModalBg').classList.add('open');
+          await refreshBindCode({server_url: server});
+          refreshBindClients();
+          return;
+        }
+        if (!server || !/^\d{6}$/.test(code)) {
+          showToast('请输入 6 位数字配对码');
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = '配对中…';
+        try {
+          await ipcCall('daemon_pair', { server, code, name, group: '主控', tags: 'Visor' }, 12000);
+          closePairModal();
+          showToast('已发起配对并启动守护进程');
+          setTimeout(() => refreshOverview(true), 1200);
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '开始配对并启动';
+        }
+      }
+
+      // Wire events
+      document.getElementById('vdPresetRow').addEventListener('click', (e) => {
+        const btn = e.target.closest('.preset-btn');
+        if (!btn) return;
+        selectedVdSpec = btn.dataset.spec || '2560x1440@2';
+        syncPresetSelection();
+        if (lastOverview && lastOverview.pc_virtual_display && lastOverview.pc_virtual_display.active) {
+          // Apply new resolution immediately when virtual display is already active
+          ipcCall('virtual_display_toggle', { enable: true, spec: selectedVdSpec }, 8000)
+            .then(() => {
+              showToast('已切换扩展屏分辨率: ' + selectedVdSpec.replace('@2', ''));
+              refreshOverview(true);
+            })
+            .catch((err) => showToast(err.message));
+        }
+      });
+
+      document.getElementById('btnVdToggle').addEventListener('click', toggleVirtualDisplay);
+      document.getElementById('btnOpenDisplays').addEventListener('click', () => openSettings('displays'));
+      document.getElementById('btnRefreshNow').addEventListener('click', async () => {
+        await refreshOverview(true);
+        showToast('已刷新权限与设备状态');
+      });
+
+      document.getElementById('btnDaemonToggle').addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          await ipcCall('daemon_restart', {}, 10000);
+          showToast('宿主机守护进程已重启');
+          setTimeout(() => refreshOverview(true), 900);
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      document.getElementById('chkAutostart').addEventListener('change', async (e) => {
+        const chk = e.currentTarget;
+        chk.dataset.busy = '1';
+        try {
+          await ipcCall('autostart_set', { enabled: chk.checked }, 5000);
+          showToast(chk.checked ? '已开启登录自动后台启动' : '已关闭开机自启');
+        } catch (err) {
+          chk.checked = !chk.checked;
+          showToast(err.message);
+        } finally {
+          delete chk.dataset.busy;
+        }
+      });
+
+      document.getElementById('lanCopyBox').addEventListener('click', async () => {
+        const text = document.getElementById('mLan').textContent || '';
+        if (!text || text === '--') return;
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast('已复制直连地址: ' + text);
+        } catch (_) {
+          showToast('局域网地址: ' + text);
+        }
+      });
+
+      document.getElementById('btnCopyDiag').addEventListener('click', async () => {
+        const summary = JSON.stringify({
+          version: lastOverview && lastOverview.app_version_display,
+          daemon_running: lastOverview && lastOverview.daemon_running,
+          paired: lastOverview && lastOverview.paired,
+          permissions: lastOverview && lastOverview.permissions,
+          stream: lastOverview && lastOverview.stream,
+          pc_virtual_display: lastOverview && lastOverview.pc_virtual_display,
+          displays: lastOverview && lastOverview.displays,
+        }, null, 2);
+        try {
+          await navigator.clipboard.writeText(summary);
+          showToast('诊断摘要已复制到剪贴板');
+        } catch (_) {
+          showToast('复制失败，请展开日志查看');
+        }
+      });
+
+      document.getElementById('btnToggleLogs').addEventListener('click', async () => {
+        logsExpanded = !logsExpanded;
+        document.getElementById('logsBody').classList.toggle('open', logsExpanded);
+        document.getElementById('btnToggleLogs').textContent = logsExpanded ? '收起日志' : '展开日志';
+        if (logsExpanded) await refreshOverview(true);
+      });
+
+      document.getElementById('btnOpenBind').addEventListener('click', openBindModal);
+      document.getElementById('btnCloseBind').addEventListener('click', closeBindModal);
+      document.getElementById('btnRefreshBindCode').addEventListener('click', () => refreshBindCode());
+      document.getElementById('tailDirect').addEventListener('change', () => refreshBindCode());
+      document.getElementById('btnRefreshClients').addEventListener('click', refreshBindClients);
+      document.getElementById('bindCodeBox').addEventListener('click', async () => {
+        if (!currentBindCode) return;
+        try {
+          await navigator.clipboard.writeText(currentBindCode);
+          showToast('已复制 6 位匹配码: ' + currentBindCode);
+        } catch (_) {
+          showToast('匹配码: ' + currentBindCode);
+        }
+      });
+      document.getElementById('bindModalBg').addEventListener('click', (e) => {
+        if (e.target === e.currentTarget) closeBindModal();
+      });
+
+      function formatBytes(n) {
+        if (!n || n <= 0) return '0 B';
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        return (n / (1024 * 1024)).toFixed(1) + ' MB';
+      }
+
+      function formatMillisShort(ms) {
+        if (!ms) return '刚刚';
+        const sec = ms > 1e12 ? Math.floor(ms / 1000) : ms;
+        return formatEpochShort(sec);
+      }
+
+      function setDropOverlay(active, count) {
+        const el = document.getElementById('dropOverlay');
+        if (!el) return;
+        el.classList.toggle('active', !!active);
+        if (active) {
+          setText('dropOverlayTitle', count > 1 ? ('松手发送 ' + count + ' 个文件到手机') : '松手即可发送到手机');
+        }
+      }
+
+      async function sendFilePathsToPhone(paths) {
+        if (!Array.isArray(paths) || paths.length === 0) return;
+        showToast('正在发送 ' + paths.length + ' 个文件到手机…');
+        try {
+          const res = await ipcCall('transfer_send_files', { paths }, 20000);
+          const items = Array.isArray(res && res.items) ? res.items : [];
+          const errs = Array.isArray(res && res.errors) ? res.errors : [];
+          if (items.length > 0) {
+            const first = items[0].filename || '文件';
+            showToast(items.length > 1 ? ('已发送 ' + first + ' 等 ' + items.length + ' 个文件到手机') : ('已发送 ' + first + ' 到手机'));
+          } else if (errs.length > 0) {
+            showToast('发送失败: ' + errs[0]);
+          } else {
+            showToast('没有可发送的常规文件');
+          }
+          await refreshTransfers();
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+
+      window.__visorDragDrop = function (phase, payload) {
+        if (phase === 'enter') {
+          setDropOverlay(true, Number(payload) || 1);
+        } else if (phase === 'leave') {
+          setDropOverlay(false, 0);
+        } else if (phase === 'drop') {
+          setDropOverlay(false, 0);
+          if (Array.isArray(payload) && payload.length > 0) {
+            sendFilePathsToPhone(payload);
+          }
+        }
+      };
+
+      // Global safety resets for drag overlay (UI_INTERACTION_RULES.md)
+      window.addEventListener('blur', () => setDropOverlay(false, 0));
+      window.addEventListener('dragend', () => setDropOverlay(false, 0));
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) setDropOverlay(false, 0);
+        else if (windowVisible) refreshOverview(true);
+      });
+      window.addEventListener('focus', () => {
+        if (windowVisible && !document.hidden) refreshOverview(true);
+      });
+
+      async function refreshTransfers() {
+        const listEl = document.getElementById('transferList');
+        if (!listEl) return;
+        try {
+          const data = await ipcCall('transfer_list', {}, 8000);
+          const items = Array.isArray(data && data.items) ? data.items : [];
+          const sig = JSON.stringify(items.map((x) => [x.id, x.cloud_ready, x.local_path]));
+          if (listEl.dataset.sig === sig) return;
+          listEl.dataset.sig = sig;
+          listEl.textContent = '';
+          if (items.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'xfer-row';
+            empty.innerHTML = '<span style="color:var(--text-muted);font-size:12px;">暂无传输记录，把图片/视频/文件拖进窗口或在访达右键即可发送。</span>';
+            listEl.appendChild(empty);
+            return;
+          }
+          items.slice(0, 12).forEach((item) => {
+            const row = document.createElement('div');
+            row.className = 'xfer-row';
+            const main = document.createElement('div');
+            main.className = 'xfer-main';
+            const titleRow = document.createElement('div');
+            titleRow.className = 'xfer-title-row';
+            const dir = document.createElement('span');
+            const isOut = item.direction === 'mac_to_phone';
+            dir.className = 'xfer-dir ' + (isOut ? 'out' : 'in');
+            dir.textContent = isOut ? '发给手机' : '来自手机';
+            const name = document.createElement('span');
+            name.className = 'xfer-name';
+            name.textContent = item.filename || '未命名文件';
+            titleRow.appendChild(dir);
+            titleRow.appendChild(name);
+
+            const sub = document.createElement('span');
+            sub.className = 'xfer-sub';
+            const ch = item.cloud_ready ? '局域网/5G 就绪' : (item.lan_path ? '局域网直传就绪' : '已落盘');
+            sub.textContent = formatBytes(item.size_bytes) + ' · ' + ch + ' · ' + formatMillisShort(item.created_at);
+            main.appendChild(titleRow);
+            main.appendChild(sub);
+
+            const acts = document.createElement('div');
+            acts.className = 'xfer-actions';
+            if (item.local_path) {
+              const btnReveal = document.createElement('button');
+              btnReveal.type = 'button';
+              btnReveal.className = 'ghost';
+              btnReveal.textContent = '定位';
+              btnReveal.onclick = () => ipcCall('reveal_in_finder', { path: item.local_path }, 5000).catch((e) => showToast(e.message));
+              acts.appendChild(btnReveal);
+            }
+            const btnDel = document.createElement('button');
+            btnDel.type = 'button';
+            btnDel.className = 'ghost';
+            btnDel.textContent = '删';
+            btnDel.onclick = async () => {
+              try {
+                await ipcCall('transfer_delete', { id: item.id }, 8000);
+                listEl.dataset.sig = '';
+                await refreshTransfers();
+              } catch (err) {
+                showToast(err.message);
+              }
+            };
+            acts.appendChild(btnDel);
+
+            row.appendChild(main);
+            row.appendChild(acts);
+            listEl.appendChild(row);
+          });
+        } catch (_) {
+          // keep previous list calmly if offline
+        }
+      }
+
+      async function refreshClipboard() {
+        const listEl = document.getElementById('clipboardList');
+        if (!listEl) return;
+        try {
+          const data = await ipcCall('clipboard_list', {}, 8000);
+          const items = Array.isArray(data && data.items) ? data.items : [];
+          const sig = JSON.stringify(items.map((x) => [x.id, x.kind]));
+          if (listEl.dataset.sig === sig) return;
+          listEl.dataset.sig = sig;
+          listEl.textContent = '';
+          if (items.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'xfer-row';
+            empty.innerHTML = '<span style="color:var(--text-muted);font-size:12px;">暂无剪贴板记录，手机或 Mac 复制内容后会自动同步。</span>';
+            listEl.appendChild(empty);
+            return;
+          }
+          items.slice(0, 12).forEach((item) => {
+            const row = document.createElement('div');
+            row.className = 'xfer-row';
+            const main = document.createElement('div');
+            main.className = 'xfer-main';
+            const titleRow = document.createElement('div');
+            titleRow.className = 'xfer-title-row';
+            const src = document.createElement('span');
+            const fromMac = item.source_device === 'mac';
+            src.className = 'xfer-dir ' + (fromMac ? 'out' : 'in');
+            src.textContent = fromMac ? 'Mac' : '手机';
+            const preview = document.createElement('span');
+            preview.className = 'clip-preview';
+            if (item.kind === 'image') {
+              preview.textContent = '🖼️ 剪贴板图片' + (item.width && item.height ? (' (' + item.width + '×' + item.height + ')') : '');
+            } else {
+              preview.textContent = (item.text || item.preview || '').replace(/\s+/g, ' ').trim() || '(空文本)';
+            }
+            titleRow.appendChild(src);
+            titleRow.appendChild(preview);
+
+            const sub = document.createElement('span');
+            sub.className = 'xfer-sub';
+            sub.textContent = (item.source_name || (fromMac ? '本机' : '手机端')) + ' · ' + formatMillisShort(item.created_at);
+            main.appendChild(titleRow);
+            main.appendChild(sub);
+
+            const acts = document.createElement('div');
+            acts.className = 'xfer-actions';
+            if (item.kind !== 'image' && (item.text || item.preview)) {
+              const btnCopy = document.createElement('button');
+              btnCopy.type = 'button';
+              btnCopy.textContent = '复制';
+              btnCopy.onclick = async () => {
+                try {
+                  await ipcCall('clipboard_copy_local', { text: item.text || item.preview }, 5000);
+                  showToast('已复制到 Mac 剪贴板');
+                } catch (err) {
+                  showToast(err.message);
+                }
+              };
+              acts.appendChild(btnCopy);
+            }
+            row.appendChild(main);
+            row.appendChild(acts);
+            listEl.appendChild(row);
+          });
+        } catch (_) {
+          // keep previous list calmly
+        }
+      }
+
+      async function submitClipText() {
+        const input = document.getElementById('inClipText');
+        if (!input) return;
+        const text = input.value.trim();
+        if (!text) return;
+        const btn = document.getElementById('btnSendClipText');
+        if (btn) btn.disabled = true;
+        try {
+          await ipcCall('clipboard_push_text', { text }, 8000);
+          input.value = '';
+          showToast('已推送到手机剪贴板');
+          const listEl = document.getElementById('clipboardList');
+          if (listEl) listEl.dataset.sig = '';
+          await refreshClipboard();
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      }
+
+      document.getElementById('btnHandoff').addEventListener('click', async event => {
+        const btn = event.currentTarget;
+        btn.disabled = true;
+        try {
+          await ipcCall('handoff_to_phone', {}, 20000);
+          showToast('已发出接力请求');
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      document.getElementById('btnPickSendFiles').addEventListener('click', async () => {
+        try {
+          const res = await ipcCall('transfer_send_files', { pick: true }, 60000);
+          if (res && res.cancelled) return;
+          const items = Array.isArray(res && res.items) ? res.items : [];
+          if (items.length > 0) {
+            showToast('已发送 ' + items.length + ' 个文件到手机');
+            await refreshTransfers();
+          }
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      document.getElementById('btnOpenDownloads').addEventListener('click', () => {
+        ipcCall('reveal_in_finder', { path: '' }, 5000).catch((e) => showToast(e.message));
+      });
+
+      document.getElementById('btnFinderAction').addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        btn.dataset.busy = '1';
+        btn.disabled = true;
+        try {
+          await ipcCall('install_finder_action', {}, 8000);
+          showToast('访达右键「快速操作 → 发送到手机 (灵镜 Visor)」已安装生效');
+          await refreshOverview(true);
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          delete btn.dataset.busy;
+          btn.disabled = false;
+        }
+      });
+
+      document.getElementById('btnRefreshTransfers').addEventListener('click', async () => {
+        const listEl = document.getElementById('transferList');
+        if (listEl) listEl.dataset.sig = '';
+        await refreshTransfers();
+        showToast('已刷新快传记录');
+      });
+
+      document.getElementById('btnRefreshClip').addEventListener('click', async () => {
+        const listEl = document.getElementById('clipboardList');
+        if (listEl) listEl.dataset.sig = '';
+        await refreshClipboard();
+        showToast('已刷新剪贴板');
+      });
+
+      document.getElementById('btnPushLocalClip').addEventListener('click', async () => {
+        try {
+          const clip = await ipcCall('read_clipboard', {}, 5000);
+          if (clip && clip.kind === 'text' && clip.text) {
+            await ipcCall('clipboard_push_text', { text: clip.text }, 8000);
+            showToast('已把 Mac 当前剪贴板同步到手机');
+            const listEl = document.getElementById('clipboardList');
+            if (listEl) listEl.dataset.sig = '';
+            await refreshClipboard();
+          } else if (clip && clip.kind === 'image') {
+            showToast('Mac 截图剪贴板已由守护进程自动同步');
+          } else {
+            showToast('Mac 剪贴板当前为空');
+          }
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      document.getElementById('btnSendClipText').addEventListener('click', submitClipText);
+      handleImeEnter(document.getElementById('inClipText'), submitClipText);
+
+      document.getElementById('btnOpenPair').addEventListener('click', openPairModal);
+      document.getElementById('btnBannerPair').addEventListener('click', openBindModal);
+      document.getElementById('btnClosePair').addEventListener('click', closePairModal);
+      document.getElementById('btnCancelPair').addEventListener('click', closePairModal);
+      document.getElementById('btnSubmitPair').addEventListener('click', submitPair);
+      document.getElementById('pairModalBg').addEventListener('click', (e) => {
+        if (e.target === e.currentTarget) closePairModal();
+      });
+
+      handleImeEnter(document.getElementById('inCode'), submitPair);
+      handleImeEnter(document.getElementById('inName'), submitPair);
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          setDropOverlay(false, 0);
+          const pairModal = document.getElementById('pairModalBg');
+          if (pairModal && pairModal.classList.contains('open')) {
+            closePairModal();
+            return;
+          }
+          const bindModal = document.getElementById('bindModalBg');
+          if (bindModal && bindModal.classList.contains('open')) {
+            closeBindModal();
+          }
+        }
+      });
+
+      // Initial load & calm 2.5s telemetry polling
+      refreshOverview(true);
+      refreshTransfers();
+      refreshClipboard();
+      let slowTick = 0;
+      pollTimer = setInterval(() => {
+        if (!windowVisible || document.hidden) return;
+        refreshOverview(false);
+        slowTick += 1;
+        if (slowTick % 2 === 0) {
+          refreshTransfers();
+          refreshClipboard();
+        }
+      }, 2500);
+    })();
+  </script>
+</body>
+</html>

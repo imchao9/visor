@@ -1,0 +1,29 @@
+[package]
+name = "visor-mac"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+tao = "0.31"
+wry = "0.48"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
+tray-icon = { version = "0.23.1", default-features = false }
+block2 = "0.5"
+objc2-foundation = { version = "0.2", default-features = false, features = ["std", "NSString", "NSDictionary", "NSArray", "NSBundle", "NSEnumerator", "NSObject"] }
+objc2-app-kit = { version = "0.2", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[dependencies.png]
+version = "0.17"
