@@ -51,6 +51,15 @@ object ImaAdpcmCodec {
         return state
     }
 
+    // Relay carries only the type, big-endian sequence and stereo IMA payload.
+    fun decodeRelayStereoAudio(frame: ByteArray): ShortArray? {
+        if (frame.size != 5 + 487 || frame[0] != 0x02.toByte()) return null
+        val packet = ByteBuffer.allocate(12 + 487)
+            .putInt(0x49415544).put(frame, 1, 4).putShort(480).putShort(0x0201)
+            .put(frame, 5, 487)
+        return decodeStereo(packet.array())
+    }
+
     fun decodeStereo(packet: ByteArray, length: Int = packet.size): ShortArray? {
         if (length !in 20..packet.size) return null
         val b = ByteBuffer.wrap(packet, 0, length)

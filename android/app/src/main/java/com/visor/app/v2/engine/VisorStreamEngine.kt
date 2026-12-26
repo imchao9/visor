@@ -89,7 +89,7 @@ internal class VisorStreamEngine(
     private var decoder: HardwareVideoSurfaceDecoder? = null
     private var bound: Surface? = null
     @Volatile private var player: LowLatencyAudioPlayer? = null
-    private var ack: StreamProtocol.Ack? = null
+    @Volatile private var ack: StreamProtocol.Ack? = null
     private var stats = TelemetryState()
     private var codec = "h264"
     private var targetRate = 0
@@ -107,8 +107,8 @@ internal class VisorStreamEngine(
     private var lastRttMs = -1
     private var jitterEma = 0f
     private var pingAt = -1L
-    private var lastAudioSeq: Int? = null
-    private var lastAudio = -1L
+    private val audioSession = StreamAudioSession()
+    @Volatile private var lastAudio = -1L
     private val frameLoss = FrameLoss()
     private var awaitingVideoSince = -1L
     private var retriedVideo = false
@@ -121,7 +121,7 @@ internal class VisorStreamEngine(
     @Volatile private var pendingMode: StreamMode? = null
     @Volatile private var closed = false
     @Volatile private var surface: Surface? = null
-    @Volatile private var muted = false
+    private val muted get() = audioSession.muted
     @Volatile private var resumeProbePending = false
     @Volatile var lossRate = 0f
         private set
@@ -131,8 +131,8 @@ internal class VisorStreamEngine(
         resumeProbePending = true
         pli.sync()
     }
-    fun setMuted(value: Boolean) {
-        muted = value
+    @Synchronized fun setMuted(value: Boolean) {
+        audioSession.setMuted(value)
         player?.setMuted(value)
     }
     fun startListening() { if (!closed) voice.startListening() }
@@ -248,7 +248,7 @@ internal class VisorStreamEngine(
     }.distinct()
 
     private fun hello(kbps: Int) = StreamProtocol.hello(token, settings.displayIndex.coerceAtLeast(1), settings.fps, kbps,
-        3840, codec, true, true, settings.vd).toByteArray()
+        3840, codec, !muted, true, settings.vd).toByteArray()
 
     @Volatile private var wire: SecureWire? = null
     private fun DatagramSocket.sendBytes(data: ByteArray) {
@@ -362,7 +362,8 @@ internal class VisorStreamEngine(
                                     releaseDecoder()
                                     socket.sendBytes(hello(rate))
                                 }
-                                if (time >= confirmAt && synchronized(pending) { pending.isEmpty() }) {
+                                if (audioSession.needsHello(time) ||
+                                    (time >= confirmAt && synchronized(pending) { pending.isEmpty() })) {
                                     // The Mac serves one peer. Reassert the winner after late racing HELLOs.
                                     socket.sendBytes(hello(rate))
                                     confirmAt = Long.MAX_VALUE
@@ -485,7 +486,8 @@ internal class VisorStreamEngine(
         val lastReply = AtomicLong(now())
         val relayFps = minOf(settings.fps, 60)
         currentRoute = "CLOUD 4K"
-        targetRate = relayTargetBitrate(settings.mode)
+        var relayMode = settings.mode
+        targetRate = relayTargetBitrate(relayMode)
         rate = targetRate
 
         fun sendRelayHello(ws: WebSocket, c: String, kbps: Int) {
@@ -561,25 +563,10 @@ internal class VisorStreamEngine(
                         bindDecoder()
                         decoder?.offer(FecFrameAssembler.Frame(seq, payload, key, ack?.display ?: 1))
                     }
-                    0x02 -> if (n >= 12) {
-                        val seq = ((byteString[1].toInt() and 0xFF) shl 24) or
-                            ((byteString[2].toInt() and 0xFF) shl 16) or
-                            ((byteString[3].toInt() and 0xFF) shl 8) or
-                            (byteString[4].toInt() and 0xFF)
-                        if (lastAudioSeq?.let { seq - it <= 0 } == true) return
-                        val rawLen = n - 5
-                        val iaud = ByteArray(8 + rawLen)
-                        iaud[0] = 'I'.code.toByte()
-                        iaud[1] = 'A'.code.toByte()
-                        iaud[2] = 'U'.code.toByte()
-                        iaud[3] = 'D'.code.toByte()
-                        iaud[4] = byteString[1]
-                        iaud[5] = byteString[2]
-                        iaud[6] = byteString[3]
-                        iaud[7] = byteString[4]
-                        System.arraycopy(byteString.toByteArray(), 5, iaud, 8, rawLen)
-                        val samples = ImaAdpcmCodec.decodeStereo(iaud, iaud.size) ?: return
-                        lastAudioSeq = seq
+                    0x02 -> {
+                        val frame = byteString.toByteArray()
+                        val samples = ImaAdpcmCodec.decodeRelayStereoAudio(frame) ?: return
+                        if (!audioSession.acceptSequence(ByteBuffer.wrap(frame).getInt(1))) return
                         lastAudio = time
                         player?.offer(samples)
                     }
@@ -672,7 +659,8 @@ internal class VisorStreamEngine(
                     val nextMode = pendingMode
                     if (nextMode != null) {
                         pendingMode = null
-                        val desired = relayTargetBitrate(nextMode)
+                        relayMode = nextMode
+                        val desired = relayTargetBitrate(relayMode)
                         targetRate = desired
                         if (desired != rate) {
                             activeWs.send("BITRATE $relayTok $desired")
@@ -680,6 +668,11 @@ internal class VisorStreamEngine(
                             stats = stats.copy(targetBitrateMbps = rate / 1000f)
                             onStats(stats)
                         }
+                    }
+                    if (audioSession.needsHello(time)) {
+                        targetRate = relayTargetBitrate(relayMode)
+                        rate = targetRate
+                        sendRelayHello(activeWs, codec, rate)
                     }
                     flushSky(time, relayTok) { activeWs.send(it) }
                     while (true) {
@@ -775,9 +768,15 @@ internal class VisorStreamEngine(
 
     private fun negotiated(reply: StreamProtocol.Ack) {
         if (reply != ack) releaseDecoder()
-        ack = reply
         codec = reply.codec
-        if (reply.audio && player == null) player = LowLatencyAudioPlayer().also { it.setMuted(muted) }
+        synchronized(this) {
+            audioSession.negotiated(reply.audio)
+            if (reply.audio) {
+                if (player == null) player = LowLatencyAudioPlayer()
+                player?.setMuted(muted)
+            }
+            ack = reply
+        }
         stats = stats.copy(
             codecLabel = if (codec == "hevc") "HEVC" else "H.264",
             streamWidth = reply.width,
@@ -833,9 +832,8 @@ internal class VisorStreamEngine(
             }
             magic == 0x49415544 && n >= 12 -> {
                 val seq = header.int
-                if (lastAudioSeq?.let { seq - it <= 0 } == true) return
                 val samples = ImaAdpcmCodec.decodeStereo(data, n) ?: return
-                lastAudioSeq = seq
+                if (!audioSession.acceptSequence(seq)) return
                 lastAudio = time
                 player?.offer(samples)
             }
@@ -991,5 +989,42 @@ internal class FrameLoss {
         val ratio = lost.toFloat() / maxOf(1, received + lost)
         lost = 0
         return ratio
+    }
+}
+
+// UI mute changes, transport polling and WebSocket ACKs can run on different threads.
+internal class StreamAudioSession {
+    @Volatile var muted = false
+        private set
+    private var audio: Boolean? = null
+    private var attemptsLeft = 0
+    private var retryAt = 0L
+    private var lastAudioSeq: Int? = null
+
+    @Synchronized fun setMuted(value: Boolean) {
+        if (muted == value) return
+        muted = value
+        // Unmute can precede the ACK of a muted HELLO. Bound retries for lost UDP packets.
+        attemptsLeft = if (value) 0 else 3
+        retryAt = 0L
+    }
+
+    @Synchronized fun needsHello(now: Long): Boolean {
+        if (audio != false || attemptsLeft == 0 || now < retryAt) return false
+        attemptsLeft--
+        retryAt = now + 2500
+        return true
+    }
+
+    @Synchronized fun negotiated(enabled: Boolean) {
+        audio = enabled
+        if (enabled) attemptsLeft = 0
+        lastAudioSeq = null
+    }
+
+    @Synchronized fun acceptSequence(seq: Int): Boolean {
+        if (lastAudioSeq?.let { seq - it <= 0 } == true) return false
+        lastAudioSeq = seq
+        return true
     }
 }
