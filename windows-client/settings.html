@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Visor · 配对与设置</title>
+<style>
+*{box-sizing:border-box}body{background:#eef3f8;color:#14263e;font:16px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;margin:5vh auto;padding:0 16px;max-width:660px}
+h1,h2{margin:0 0 10px}h2{font-size:19px}section{background:white;padding:24px;border-radius:16px;margin:16px 0;overflow-wrap:anywhere}
+img{display:block;max-width:100%;margin:auto}button,input{font:inherit;border-radius:8px;padding:9px 14px;border:1px solid #9eaec2}button{background:#184d94;color:white;border:0;cursor:pointer}input[type=url]{width:100%;margin:10px 0}label{display:block;margin-bottom:12px}a{color:#184d94}aside{background:#fff0ca;padding:12px}p{margin:8px 0 14px}
+</style>
+<h1>Visor · {{.Name}}</h1>
+<p>{{.Status}}　<a href="">刷新状态</a></p>
+{{if .Notice}}<aside>{{.Notice}}</aside>{{end}}
+<section><h2>{{if .Relay}}中继配对{{else}}同一 Wi-Fi 直连{{end}}</h2>
+{{if .Relay}}<p>请用 Android 灵镜扫码。配对码 5 分钟内有效，请勿分享。</p>{{else}}<p>{{.Address}}　手机扫码后，请在电脑上核对设备名称和 IP 再允许。</p>{{end}}
+{{if .QR}}<img alt="配对二维码" src="data:image/png;base64,{{.QR}}">{{end}}
+<form method="post"><button name="action" value="pair">生成配对二维码</button></form></section>
+<section><h2>自建中继</h2>
+<form method="post"><label>HTTPS 地址（留空恢复直连）<input type="url" name="relay" value="{{.Relay}}" placeholder="https://relay.example.org"></label>
+<label><input type="checkbox" name="sync" {{if .Sync}}checked{{end}}> 启用中继剪贴板同步（文字和图片可能包含隐私）</label>
+<p>只填写自己信任的服务器。保存将中断当前串流，更换地址后需重新配对。</p>
+<button name="action" value="save">保存并重启</button></form></section></html>

@@ -30,8 +30,8 @@ import (
 )
 
 var (
-	BuildVersion = "1.0.0"
-	BuildNumber  = "1"
+	BuildVersion = "1.1.0"
+	BuildNumber  = "2"
 )
 
 type Config struct {
@@ -240,10 +240,10 @@ func (d *Daemon) EffectiveScreenshotRule(executorType string, dispatched *protoc
 // Run starts local services first. Only registered nodes connect to a relay.
 func (d *Daemon) Run(ctx context.Context) error {
 	relay := strings.TrimSpace(d.cfg.ServerURL) != ""
-	if relay && runtime.GOOS == "darwin" && (d.cfg.ClipboardSyncEnabled == nil || *d.cfg.ClipboardSyncEnabled) {
+	if relay && (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && (d.cfg.ClipboardSyncEnabled == nil || *d.cfg.ClipboardSyncEnabled) {
 		clipboardCtx, cancel := context.WithCancel(ctx)
 		d.clipboard = macos.NewClipboardBridge(clipboardCtx, d.pushClipboardChange)
-		if d.cfg.ScreenshotSyncEnabled == nil || *d.cfg.ScreenshotSyncEnabled {
+		if runtime.GOOS == "darwin" && (d.cfg.ScreenshotSyncEnabled == nil || *d.cfg.ScreenshotSyncEnabled) {
 			go macos.WatchScreenshots(clipboardCtx, d.pushClipboardChange)
 		}
 		defer func() {

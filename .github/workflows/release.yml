@@ -5,6 +5,26 @@ on:
 permissions:
   contents: read
 jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test Windows host and wire formats
+        run: go test ./windows-client/... ./internal/winhost ./shared/protocol ./daemon/internal/stream -run 'Test(SendInput|Bitmap|Direct|Origin|Manifest|Icon|HelloAckPingSkydive|Windows|ClipboardJSONContract)'
+      - name: Build and verify portable x64 archive
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/Visor-windows-x64.zip
+          if-no-files-found: error
   mac:
     runs-on: macos-15
     steps:
@@ -73,7 +93,7 @@ jobs:
           name: relay
           path: visor-relay-linux-amd64
   publish:
-    needs: [mac, mobile, server]
+    needs: [mac, mobile, server, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

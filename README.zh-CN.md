@@ -1,8 +1,9 @@
 <div align="center">
   <img src="assets/visor-icon-rounded.png" alt="Visor" width="116" />
   <h1>Visor (灵镜)</h1>
-  <p><em>One-Thumb Pocket Cockpit for Your AI Mac</em></p>
+  <p><em>One-Thumb Pocket Cockpit for Your AI Desktop</em></p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-315981" alt="Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-2267ad" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/macOS-14%2B-26282e" alt="macOS 14+" />
   <img src="https://img.shields.io/badge/Android-8%2B-307a66" alt="Android 8+" />
   <img src="https://img.shields.io/badge/HEVC-4K%20%C2%B7%20120Hz-e85d2a" alt="4K and 120Hz modes" />
@@ -13,6 +14,27 @@
 
 出门后，Mac 上的编程助手停在一个确认框前。打开灵镜，看清它准备改什么，用语音或文字补一句要求。需要自己操作时，拇指点一下就能接手。
 
+## 网络模式与服务器依赖
+
+**Visor 不提供公共云中继。** 手机走蜂窝网络或两端跨网且没有可直达的私网路由时，需要自备一台公网 Linux 服务器。可从附近节点的 1 核 1 GB VPS 起步，按串流码率和文件量预留带宽与流量。详见[中继部署、端口、证书与鉴权](docs/SELF_HOSTED_RELAY.md)。
+
+| 网络模式 | 服务器依赖 | 可用能力 |
+| --- | --- | --- |
+| 同一 Wi-Fi、可信局域网直连 | 无需服务器 | 发现或扫码、本机确认配对、看屏和键鼠控制、Skydive 文字上屏、手机向电脑直传文件 |
+| 蜂窝网络、跨网中继 | 自建公网 HTTPS/WSS 中继 | 远程配对和信令中转、远控、Skydive 文字、双向文件传输与剪贴板同步 |
+
+即使在同一 Wi-Fi，电脑向手机发送文件时的通知登记和剪贴板历史同步也需要中继。已有 Tailscale 等私网路由的设备可在支持时直连。
+
+## Windows 10/11 x64 上手
+
+1. 从 [Releases](https://github.com/imchao9/visor/releases) 下载 **Visor-windows-x64.zip**，完整解压，用普通用户运行 **Visor.exe**。首次遇到 SmartScreen 提醒请先核对发布来源。Windows 防火墙仅允许守护进程访问可信专用网络。
+2. 右键托盘图标打开「配对与设置」。同一 Wi-Fi 下用 Android 灵镜扫码，在电脑上核对手机名称和 IP 后允许。先聚焦目标输入框，再用 Skydive 发文字。文件默认收至 `%USERPROFILE%\Downloads\Visor`。
+3. 跨网时打开「配置自建中继」，填写 HTTPS 根地址，按需勾选剪贴板同步，保存后生成新二维码，5 分钟内扫码。用「发送文件到手机」选择文件。地址清空后保存并重新配对即可恢复直连。托盘「退出」会关闭宿主端。
+
+Windows 使用 DXGI 采集主屏，GDI 兜底，Media Foundation 编码 H.264。N 版系统需安装媒体功能包。UAC 安全桌面、锁屏和更高权限窗口可能阻止抓屏或输入，需在电脑上处理。下文 HEVC、虚拟屏和语音集成适用于 Mac。
+
+源码构建需安装 Go、Visual Studio C++ 工具和 Windows SDK。在 x64 PowerShell 7 中执行 `./scripts/build-windows.ps1`，产物为 `dist/Visor-windows-x64.zip`，CI 会校验压缩包清单。
+
 ## 核心能力
 
 - **竖屏看桌面，单手控光标。** ScreenCaptureKit 和 VideoToolbox 提供 H.264 / HEVC 低延迟串流。下半屏是黑曜石触控板，支持惯性滚动，放大后视野跟随光标。
@@ -22,7 +44,7 @@
 
 语音需要配置识别服务。4K 是分辨率选项，120 Hz 是刷新率目标，实际效果取决于设备和网络。
 
-## 30 秒上手
+## Mac 30 秒上手
 
 装好两端并完成系统授权后，配对无需注册账号，也无需部署服务器。
 

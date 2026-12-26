@@ -19,8 +19,8 @@ android {
             it.scheme in listOf("http", "https") && it.host != null && it.userInfo == null && it.query == null && it.fragment == null
         })
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"$relay\"")
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     val signingStore = System.getenv("VISOR_SIGN_STORE")

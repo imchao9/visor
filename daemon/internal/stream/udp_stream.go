@@ -31,15 +31,15 @@ const (
 	DefaultUDPPort = 18912
 )
 
-// FindCaptureBinary locates the native Swift ScreenCaptureKit + VideoToolbox H.264 helper binary.
+// FindCaptureBinary locates the bundled capture helper.
 func FindCaptureBinary() string {
 	if exe, err := os.Executable(); err == nil {
-		cand := filepath.Join(filepath.Dir(exe), "visor-capture")
+		cand := filepath.Join(filepath.Dir(exe), captureName)
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return cand
 		}
 	}
-	for _, cand := range []string{"./bin/visor-capture", "/Applications/Visor.app/Contents/MacOS/visor-capture"} {
+	for _, cand := range captureFallbacks {
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return cand
 		}
@@ -123,6 +123,7 @@ func runCapture(ctx context.Context, display, fps, bitrateKbps, maxWidth int, op
 	if opts.vd != "" {
 		cmd.Args = append(cmd.Args, "--virtual-display", opts.vd)
 	}
+	configureCapture(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -573,6 +574,7 @@ func (s *UDPServer) readLoop(ctx context.Context) {
 		switch fields[0] {
 		case "HELLO":
 			disp, fps, bitrate, width, opts := parseHello(strings.Fields(msg))
+			opts = platformOptions(opts)
 			s.startOrUpdateStream(ctx, peer, disp, fps, bitrate, width, opts)
 		case "SKYDIVE":
 			if len(fields) == 3 {

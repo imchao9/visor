@@ -1,3 +1,5 @@
+//go:build darwin
+
 package macos
 
 import (
@@ -21,17 +23,6 @@ import (
 )
 
 const clipboardWriteTTL = 10 * time.Second
-
-type ClipboardSnapshot struct {
-	Empty    bool   `json:"empty,omitempty"`
-	Kind     string `json:"kind,omitempty"`
-	Text     string `json:"text,omitempty"`
-	MimeType string `json:"mime_type,omitempty"`
-	ImageB64 string `json:"image_b64,omitempty"`
-	Width    int    `json:"width,omitempty"`
-	Height   int    `json:"height,omitempty"`
-	SHA256   string `json:"sha256,omitempty"`
-}
 
 type clipboardHelperMessage struct {
 	ClipboardSnapshot

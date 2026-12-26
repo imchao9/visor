@@ -1,3 +1,5 @@
+//go:build darwin
+
 package macos
 
 import (
@@ -21,11 +23,6 @@ func OpenHandoffURL(ctx context.Context, raw string) error {
 		return errors.New("invalid web link")
 	}
 	return exec.CommandContext(ctx, "/usr/bin/open", raw).Run()
-}
-
-type Handoff struct {
-	Files      []string
-	URL, Title string
 }
 
 // Only query the active application. Never interpolate filenames or URLs into scripts.

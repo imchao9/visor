@@ -1,8 +1,9 @@
 <div align="center">
   <img src="assets/visor-icon-rounded.png" alt="Visor" width="116" />
   <h1>Visor (灵镜)</h1>
-  <p><em>One-Thumb Pocket Cockpit for Your AI Mac</em></p>
+  <p><em>One-Thumb Pocket Cockpit for Your AI Desktop</em></p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-315981" alt="Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-2267ad" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/macOS-14%2B-26282e" alt="macOS 14+" />
   <img src="https://img.shields.io/badge/Android-8%2B-307a66" alt="Android 8+" />
   <img src="https://img.shields.io/badge/HEVC-4K%20%C2%B7%20120Hz-e85d2a" alt="4K and 120Hz modes" />
@@ -10,6 +11,27 @@
 </div>
 
 Your coding agent has stopped at a dialog. Open the live Mac desktop on Android, read the warning, send a correction by voice or text, then tap the control yourself. Visor brings the agent, its screen and your input into one view.
+
+## Network modes and server requirements
+
+**Visor has no hosted public relay.** For cellular or cross-network access without a direct private route, provide your own public Linux server. A nearby 1 vCPU / 1 GB VPS is a starting point. Budget bandwidth for video and transfers. See [deployment, ports, TLS and authentication](docs/SELF_HOSTED_RELAY.md).
+
+| Mode | Server requirement | Available features |
+| --- | --- | --- |
+| Same Wi-Fi / trusted LAN | None | Discover or scan and approve locally, remote screen and input, Skydive text, phone-to-PC LAN uploads |
+| Relay over cellular / separate networks | Your public HTTPS/WSS relay | Remote pairing and signaling, remote control, Skydive text, two-way transfers and clipboard sync |
+
+Desktop-to-phone file announcements and synchronized clipboard history use the relay even on Wi-Fi. An existing private route such as Tailscale can carry direct traffic where supported.
+
+## Windows 10/11 x64 quick start
+
+1. Download **Visor-windows-x64.zip** from [Releases](https://github.com/imchao9/visor/releases). Extract everything and run **Visor.exe** as a normal user. For a SmartScreen warning, verify the release source before proceeding. Allow the daemon through Windows Firewall only on trusted private networks.
+2. Right-click the tray icon and choose **配对与设置**. On the same Wi-Fi, scan the QR with Visor for Android and approve the expected phone on Windows. Focus a text field before sending Skydive text. Received files go to `%USERPROFILE%\Downloads\Visor`.
+3. For cellular access, enter your HTTPS origin under **配置自建中继**, optionally enable clipboard sync, save, then generate and scan a fresh QR within five minutes. Use **发送文件到手机** to send a file. Clear the address and pair again to return to direct mode. **退出** stops the host.
+
+Windows streams the primary screen in H.264 via DXGI with GDI fallback and Media Foundation. N editions need the Media Feature Pack. UAC secure desktop, the lock screen and higher-integrity apps may block capture or input. Dismiss prompts locally. HEVC, virtual displays and voice integration below are Mac features.
+
+Build from PowerShell 7 on x64 with Go and Visual Studio C++/Windows SDK installed using `./scripts/build-windows.ps1`. CI also validates the archive at `dist/Visor-windows-x64.zip`.
 
 ## Core capabilities
 
@@ -20,7 +42,7 @@ Your coding agent has stopped at a dialog. Open the live Mac desktop on Android,
 
 Voice needs a configured speech provider. The 4K preset and 120 Hz target depend on hardware and network conditions.
 
-## 30-second quick start
+## Mac quick start
 
 After installing the app and granting permissions, pairing needs no account or relay.
 

@@ -11,8 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -236,36 +234,9 @@ func (d *Daemon) afterReceive(ctx context.Context, info stream.ReceivedFileInfo)
 	if err != nil || int64(len(data)) != info.SizeBytes || protocol.ClipboardSHA256(data) != info.SHA256 {
 		return
 	}
-	if err = write(ctx, info.MimeType, data, info.SHA256); err != nil && runtime.GOOS == "darwin" && d.transfers.writeImage == nil {
-		// The existing sync bridge and Swift helper cap payloads at 5 MiB.
-		// Pass larger local images as binary stdin, never as shell source or argv.
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", `ObjC.import("AppKit")
- const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile
- const image = $.NSImage.alloc.initWithData(data)
- if (!image.isNil()) {
- const pb = $.NSPasteboard.generalPasteboard
- pb.clearContents
- pb.writeObjects([image])
- }`)
-		cmd.Stdin = bytes.NewReader(data)
-		if cmd.Run() != nil {
-			log.Print("transfer clipboard write failed")
-		}
+	if err = write(ctx, info.MimeType, data, info.SHA256); err != nil && d.transfers.writeImage == nil {
+		fallbackImage(ctx, data)
 	}
-}
-
-func notifyReceived(info stream.ReceivedFileInfo) {
-	if runtime.GOOS != "darwin" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	body := fmt.Sprintf("%s · %d B", info.Filename, info.SizeBytes)
-	_ = exec.CommandContext(ctx, "/usr/bin/osascript", "-e", `on run argv
- display notification (item 1 of argv) with title "灵镜 Visor · 收到文件"
- end run`, "--", body).Run()
 }
 
 func (d *Daemon) handoff(ctx context.Context, s *stream.TransferServer) error {

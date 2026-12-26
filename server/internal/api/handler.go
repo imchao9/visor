@@ -390,8 +390,8 @@ func (s *Server) handleDownloadLandingPage(w http.ResponseWriter, r *http.Reques
 }
 
 var (
-	ServerVersion = "1.0.0"
-	ServerBuild   = "1"
+	ServerVersion = "1.1.0"
+	ServerBuild   = "2"
 )
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

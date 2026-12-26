@@ -398,6 +398,7 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 			switch fields[0] {
 			case "HELLO":
 				disp, fps, bitrate, width, opts := parseHello(strings.Fields(msg))
+				opts = platformOptions(opts)
 				startCap(disp, fps, bitrate, width, opts)
 
 			case "STOP":
