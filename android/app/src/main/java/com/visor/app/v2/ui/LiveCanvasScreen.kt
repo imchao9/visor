@@ -298,7 +298,9 @@ fun LiveCanvasScreen(
     var viewportPanLocked by remember { mutableStateOf(false) }
     val canvasScope = rememberCoroutineScope()
     var canvasFlingJob by remember { mutableStateOf<Job?>(null) }
+    val zoomPill = remember { ZoomPillState(canvasScope, state.zoomScale) }
     LaunchedEffect(state.zoomScale) {
+        zoomPill.onZoomChanged(state.zoomScale)
         if (state.zoomScale <= 1.04f && viewportPanLocked) {
             viewportPanLocked = false
         }
@@ -445,6 +447,7 @@ fun LiveCanvasScreen(
 
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        zoomPill.dismiss()
                         canvasFlingJob?.cancel()
                         canvasFlingJob = null
                         gestures.resetScrollRemainder()
@@ -946,6 +949,7 @@ fun LiveCanvasScreen(
                     onZoomPresetChanged = { nextZoom ->
                         uiPrefs.edit().putFloat("portrait_zoom_preset", nextZoom).apply()
                     },
+                    onTrackpadDown = zoomPill::dismiss,
                     onCursorActivity = {
                         cursorActiveUntil = System.currentTimeMillis() + 1400L
                         nowTick = System.currentTimeMillis()
@@ -1342,8 +1346,12 @@ fun LiveCanvasScreen(
         // 6.4 Subtle Zoom Control Pill (appears in top-left ONLY when desktop is zoomed > 1.12x)
         // Left segment toggles 1-finger full-2D viewport pan vs default Plan-B (vertical scroll + horizontal pan);
         // right segment resets zoom to 1.0x.
+        val showZoomPill = zoomPill.visible && !state.skydive.isListening && !showGestureGuide
+        // Remove both hit targets immediately, even while the row is fading out.
+        fun Modifier.pillClick(action: () -> Unit) =
+            if (showZoomPill) clickable(onClick = action) else this
         AnimatedVisibility(
-            visible = state.zoomScale > 1.12f && !state.skydive.isListening && !showGestureGuide,
+            visible = showZoomPill,
             enter = fadeIn(tween(150)),
             exit = fadeOut(tween(200)),
             modifier = Modifier
@@ -1366,8 +1374,9 @@ fun LiveCanvasScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(topStart = 999.dp, bottomStart = 999.dp))
                         .background(if (viewportPanLocked) Color(0x33E85D2A) else Color.Transparent)
-                        .clickable {
+                        .pillClick {
                             HybridHaptics.tick(context)
+                            zoomPill.onModeToggle()
                             viewportPanLocked = !viewportPanLocked
                             actionFeedbackText = if (viewportPanLocked) "单指自由移屏" else "纵滑滚内容 · 横滑移视野"
                             actionFeedbackStamp = System.currentTimeMillis()
@@ -1398,9 +1407,10 @@ fun LiveCanvasScreen(
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(topEnd = 999.dp, bottomEnd = 999.dp))
-                        .clickable {
+                        .pillClick {
                             HybridHaptics.tick(context)
                             viewportPanLocked = false
+                            zoomPill.dismiss()
                             gestures.resetZoom()
                         }
                         .padding(horizontal = 10.dp, vertical = 6.dp),

@@ -91,6 +91,7 @@ fun PortraitWorkstationPane(
     onSelectionTriggered: () -> Unit,
     onDismissSelectionBar: () -> Unit,
     onZoomPresetChanged: (Float) -> Unit,
+    onTrackpadDown: () -> Unit,
     onCursorActivity: () -> Unit,
     onActionFeedback: (String) -> Unit,
     onSendKey: (String) -> Unit,
@@ -148,6 +149,7 @@ fun PortraitWorkstationPane(
 
                         awaitEachGesture {
                             val firstDown = awaitFirstDown(requireUnconsumed = false)
+                            onTrackpadDown()
                             flingJob?.cancel()
                             flingJob = null
                             if (shortcutSheetOpen) shortcutSheetOpen = false
