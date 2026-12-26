@@ -19,6 +19,17 @@ internal enum class StreamDropAction {
  * have to tap the Mac card manually after switching away to another app and coming back.
  */
 internal object ResumeReconnectPolicy {
+    fun shouldPark(userDisconnected: Boolean, targetId: String?) =
+        !userDisconnected && !targetId.isNullOrBlank()
+
+    fun rememberedTarget(enabled: Boolean, id: String?) = id?.takeIf { enabled && it.isNotBlank() }
+
+    fun shouldStayInDesktopSurface(phase: ConnectionPhase, targetId: String?) =
+        phase == ConnectionPhase.LIVE || (phase != ConnectionPhase.ERROR && !targetId.isNullOrBlank())
+
+    fun <T> selectTarget(nodes: List<T>, requiredId: String?, id: (T) -> String, usable: (T) -> Boolean) =
+        nodes.firstOrNull { (requiredId == null || id(it) == requiredId) && usable(it) }
+
     fun decideOnForeground(
         userDisconnected: Boolean,
         phase: ConnectionPhase,

@@ -83,4 +83,39 @@ class ResumeReconnectPolicyTest {
         )
         assertEquals(ResumeAction.NONE, resume)
     }
+
+    @Test
+    fun activityDestructionParksOnlyAnExistingDesktop() {
+        assertEquals(true, ResumeReconnectPolicy.shouldPark(false, "B"))
+        assertEquals(false, ResumeReconnectPolicy.shouldPark(true, "B"))
+        assertEquals(false, ResumeReconnectPolicy.shouldPark(false, null))
+        assertEquals(ResumeAction.RECONNECT_NODE, ResumeReconnectPolicy.decideOnForeground(
+            false, ConnectionPhase.DISCONNECTED, false, true, true
+        ))
+    }
+
+    @Test
+    fun onlyEnabledLiveMemoryRestoresAfterProcessDeath() {
+        assertEquals("B", ResumeReconnectPolicy.rememberedTarget(true, "B"))
+        assertEquals(null, ResumeReconnectPolicy.rememberedTarget(false, "B"))
+        assertEquals(null, ResumeReconnectPolicy.rememberedTarget(true, " "))
+    }
+
+    @Test
+    fun partialLanDiscoveryNeverSubstitutesAnotherComputer() {
+        fun target(vararg ids: String) = ResumeReconnectPolicy.selectTarget(ids.toList(), "B", { it }, { true })
+        assertEquals(null, target("A"))
+        assertEquals("B", target("A", "B"))
+        assertEquals(null, ResumeReconnectPolicy.selectTarget(listOf("A", "B"), "B", { it }, { it == "A" }))
+    }
+
+    @Test
+    fun parkedDesktopSurvivesDiscoveryAndReconnectUntilDisconnectOrError() {
+        for (phase in listOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.SEARCHING, ConnectionPhase.CONNECTING)) {
+            assertEquals(true, ResumeReconnectPolicy.shouldStayInDesktopSurface(phase, "B"))
+            assertEquals(false, ResumeReconnectPolicy.shouldStayInDesktopSurface(phase, null))
+        }
+        assertEquals(false, ResumeReconnectPolicy.shouldStayInDesktopSurface(ConnectionPhase.ERROR, "B"))
+        assertEquals(true, ResumeReconnectPolicy.shouldStayInDesktopSurface(ConnectionPhase.LIVE, "B"))
+    }
 }

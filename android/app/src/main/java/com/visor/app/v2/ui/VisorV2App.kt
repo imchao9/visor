@@ -67,6 +67,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.visor.app.v2.engine.ResumeReconnectPolicy
 import com.visor.app.v2.engine.ConnectionPhase
 import com.visor.app.v2.engine.VisorV2ViewModel
 import kotlinx.coroutines.delay
@@ -162,8 +163,9 @@ fun VisorV2App(
     }
 
     val isLive = state.phase == ConnectionPhase.LIVE
+    val desktop = ResumeReconnectPolicy.shouldStayInDesktopSurface(state.phase, state.activeNodeId)
+    LaunchedEffect(desktop) { onImmersiveModeChange(desktop) }
     LaunchedEffect(isLive) {
-        onImmersiveModeChange(isLive)
         if (isLive) {
             HybridHaptics.connectSnap(context)
         } else {
@@ -200,7 +202,7 @@ fun VisorV2App(
                 .background(HybridColors.PitchBlack)
         ) {
             Crossfade(
-                targetState = isLive,
+                targetState = desktop,
                 animationSpec = tween(durationMillis = 260),
                 label = "surface_transition"
             ) { live ->
@@ -263,6 +265,22 @@ fun VisorV2App(
             }
 
             if (pip) return@Box
+            if (desktop && !isLive) {
+                Surface(
+                    modifier = Modifier.align(Alignment.TopCenter)
+                        .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout))
+                        .padding(12.dp),
+                    shape = RoundedCornerShape(50),
+                    color = Color.Black.copy(alpha = 0.68f)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("正在恢复连接…", color = Color.White, fontSize = 13.sp,
+                            modifier = Modifier.padding(start = 16.dp))
+                        Text("切换电脑", color = Color(0xFFFFA57C), fontSize = 13.sp,
+                            modifier = Modifier.clickable(onClick = vm::disconnect).padding(14.dp))
+                    }
+                }
+            }
             if (isLive && drawerOpen) {
                 QuickControlDrawer(
                     onPip = onPip, onCurtain = vm::toggleCurtain,

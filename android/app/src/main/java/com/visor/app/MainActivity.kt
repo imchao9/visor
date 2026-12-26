@@ -196,7 +196,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         if (EdgePortal.activity.get() === this) EdgePortal.activity.clear()
         if (!isChangingConfigurations) {
-            if (EdgePortal.service) vm.disconnect()
+            if (EdgePortal.activity.get() == null) vm.parkForBackground()
             EdgePortal.release()
         }
         super.onDestroy()

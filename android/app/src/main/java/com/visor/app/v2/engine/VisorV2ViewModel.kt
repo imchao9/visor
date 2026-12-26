@@ -47,7 +47,12 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
     private fun client() = VisorApi(prefs.serverUrl, prefs.apiKey, prefs.socks5Proxy)
     private var api = client()
     private val uiPrefs = application.getSharedPreferences("visor_v2_ui", Context.MODE_PRIVATE)
+    private val initialTarget = ResumeReconnectPolicy.rememberedTarget(
+        uiPrefs.getBoolean("auto_resume_desktop", false), uiPrefs.getString("last_active_node_id", null)
+    )
     private val mutable = MutableStateFlow(VisorV2UiState(
+        activeNodeId = initialTarget,
+        selectedNodeId = initialTarget,
         skyEngine = uiPrefs.getString("sky_engine", "mini") ?: "mini",
         transferClipboard = TransferClipboardState(screenshots = uiPrefs.getBoolean("screenshots", true), autoClipboardSync = uiPrefs.getBoolean("auto_clipboard_sync", true)),
         serverUrl = prefs.serverUrl,
@@ -65,7 +70,7 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
     private var generation = 0L
     private var current: NodeDto? = null
     private var lastConnectedNode: NodeDto? = null
-    private var userDisconnected = false
+    private var userDisconnected = initialTarget == null
     private var appInForeground = true
     private var backgroundDropped = false
     private var autoRecoveryBudget = 2
@@ -99,7 +104,8 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
 
     init {
         uploadPendingCrashIfAny()
-        refreshNodesAndAutoConnect(autoConnect = EdgePortal.activity.get() != null)
+        backgroundDropped = initialTarget != null && EdgePortal.activity.get() == null
+        refreshNodesAndAutoConnect(autoConnect = initialTarget != null && !backgroundDropped)
         checkForUpdate()
     }
 
@@ -257,7 +263,7 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
             val saved = cachedNode()
             // Keep LAN usable even if the remote server is timing out.
             if (local.isNotEmpty() && !cloud.isCompleted) {
-                publishNodes(LanPairClient.merge(local, emptyList(), saved), autoConnect)
+                publishNodes(LanPairClient.merge(local, emptyList(), saved), autoConnect, partial = true)
             }
             val result = cloud.await()
             ensureActive()
@@ -291,12 +297,20 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
         }
     }
 
-    private fun publishNodes(nodes: List<NodeDto>, autoConnect: Boolean) {
-        val selected = nodes.find { it.id == state.value.selectedNodeId && usable(it) }
-            ?: nodes.firstOrNull(::usable) ?: nodes.first()
+    private fun publishNodes(nodes: List<NodeDto>, autoConnect: Boolean, partial: Boolean = false) {
+        // LAN may finish before cloud discovery. Never substitute a different Mac.
+        val requiredId = state.value.activeNodeId
+        val target = ResumeReconnectPolicy.selectTarget(nodes, requiredId, { it.id }, ::usable)
+        if (requiredId != null && target == null) {
+            mutable.update { it.copy(nodes = nodes) }
+            if (!partial && autoConnect && engine == null) fail("原电脑不可用，请重新选择电脑")
+            return
+        }
+        val selected = if (requiredId != null) checkNotNull(target) else
+            nodes.find { it.id == state.value.selectedNodeId && usable(it) } ?: target ?: nodes.first()
         mutable.update { it.copy(nodes = nodes, selectedNodeId = selected.id, errorMessage = null,
             phase = if (engine == null) ConnectionPhase.DISCONNECTED else it.phase) }
-        if (autoConnect && engine == null && usable(selected)) startStream(selected)
+        if (autoConnect && engine == null && target != null) startStream(selected)
         onTargetAvailable()
     }
 
@@ -385,6 +399,17 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
         appInForeground = false
     }
 
+    fun parkForBackground() {
+        appInForeground = false
+        monitoring = false
+        if (!ResumeReconnectPolicy.shouldPark(userDisconnected, state.value.activeNodeId)) return
+        refresh?.cancel()
+        stopStream()
+        backgroundDropped = true
+        mutable.update { it.copy(phase = ConnectionPhase.DISCONNECTED, errorMessage = null,
+            skydive = SkydiveVoiceState(), telemetry = TelemetryState()) }
+    }
+
     fun onAppForegrounded() {
         appInForeground = true
         listen()
@@ -393,10 +418,9 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
         autoRecoveryBudget = 2
         val phase = state.value.phase
         val activeEngine = engine
-        val target = lastConnectedNode?.takeIf(::usable)
-            ?: state.value.nodes.firstOrNull { it.id == state.value.selectedNodeId && usable(it) }
-            ?: state.value.nodes.firstOrNull(::usable)
-            ?: cachedNode()
+        val requiredId = state.value.activeNodeId ?: return
+        val target = lastConnectedNode?.takeIf { it.id == requiredId && usable(it) }
+            ?: state.value.nodes.firstOrNull { it.id == requiredId && usable(it) }
         when (
             ResumeReconnectPolicy.decideOnForeground(
                 userDisconnected = userDisconnected,
@@ -455,6 +479,8 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
             relayApiKey = prefs.apiKey,
             onReady = { ack, stats -> publish {
                 cacheWake(node)
+                uiPrefs.edit().putString("last_active_node_id", node.id)
+                    .putBoolean("auto_resume_desktop", true).apply()
                 backgroundDropped = false
                 autoRecoveryBudget = 2
                 mutable.update { it.copy(phase = ConnectionPhase.LIVE, telemetry = stats,
@@ -508,19 +534,7 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
                         remainingBudget = autoRecoveryBudget
                     )
                 ) {
-                    StreamDropAction.PARK_FOR_RESUME -> {
-                        stopStream()
-                        backgroundDropped = true
-                        mutable.update {
-                            it.copy(
-                                phase = ConnectionPhase.DISCONNECTED,
-                                activeNodeId = null,
-                                errorMessage = null,
-                                skydive = SkydiveVoiceState(),
-                                telemetry = TelemetryState()
-                            )
-                        }
-                    }
+                    StreamDropAction.PARK_FOR_RESUME -> parkForBackground()
                     StreamDropAction.RECONNECT_SAME_NODE -> {
                         autoRecoveryBudget -= 1
                         DiagLogger.log("v2.resume", "seamless reconnect after live drop", mapOf("node" to node.id, "msg" to message, "budget" to autoRecoveryBudget))
@@ -549,6 +563,7 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
     }
 
     fun disconnect() {
+        uiPrefs.edit().putBoolean("auto_resume_desktop", false).remove("last_active_node_id").apply()
         userDisconnected = true
         backgroundDropped = false
         lastConnectedNode = null
@@ -1537,7 +1552,7 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
         setTransferSheetOpen(false)
         speechRecorder.cancel()
         speechJob?.cancel()
-        disconnect()
+        stopStream()
         streams.shutdown()
         super.onCleared()
     }
