@@ -15,6 +15,11 @@ import java.lang.ref.WeakReference
 
 internal enum class PortalMode { HIDDEN, BAR, DROP, SHELF }
 
+internal fun portalOverlayFlags(): Int =
+    android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        android.view.WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+
 internal fun portalMode(landscape: Boolean, live: Boolean, dragging: Boolean, shelf: Boolean) = when {
     landscape || live -> PortalMode.HIDDEN
     dragging -> PortalMode.DROP

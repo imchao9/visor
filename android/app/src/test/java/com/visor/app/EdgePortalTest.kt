@@ -5,6 +5,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EdgePortalTest {
+    @Test fun overlayFlagsNeverBlockSystemScreenshots() {
+        val flags = portalOverlayFlags()
+        assertEquals(0, flags and android.view.WindowManager.LayoutParams.FLAG_SECURE)
+    }
+
     @Test fun hiddenWinsAndDropResets() {
         assertEquals(PortalMode.HIDDEN, portalMode(true, false, true, true))
         assertEquals(PortalMode.HIDDEN, portalMode(false, true, false, true))

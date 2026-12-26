@@ -48,8 +48,7 @@ class EdgePortalService : Service() {
     private val carbon = Color.argb(240, 14, 15, 18)
     private val params = WindowManager.LayoutParams(
         1, 1, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or WindowManager.LayoutParams.FLAG_SECURE,
+        portalOverlayFlags(),
         PixelFormat.TRANSLUCENT
     ).apply { gravity = Gravity.TOP or Gravity.RIGHT }
     private var live = false
