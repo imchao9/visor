@@ -10,6 +10,21 @@ class GestureInputControllerTest {
     private val actions = mutableListOf<ComputerUseActionDto>()
     private val g = GestureInputController(state) { actions.add(it) }
 
+    @Test fun bottomEdgeScrollsBothWaysAndCornerUsesDominantAxis() {
+        for (dx in listOf(-15f, 15f)) {
+            assertEquals(TrackpadAxis.Horizontal, TrackpadAxis.resolve(true, false, dx, 1f))
+            assertEquals(TrackpadAxis.Horizontal, TrackpadAxis.resolve(true, true, dx, 1f))
+            g.onEdgeScroll(TrackpadAxis.Horizontal, dx)
+            assertEquals("scroll", actions.last().action)
+            assertEquals((dx / 2.5f).toInt(), actions.last().deltaX)
+            assertEquals(0, actions.last().deltaY)
+        }
+        assertEquals(TrackpadAxis.Vertical, TrackpadAxis.resolve(true, true, 2f, -20f))
+        assertEquals(TrackpadAxis.Vertical, TrackpadAxis.resolve(false, true, 0f, 20f))
+        assertEquals(TrackpadAxis.Cursor, TrackpadAxis.resolve(true, false, 1f, 20f))
+        assertEquals(TrackpadAxis.Cursor, TrackpadAxis.resolve(false, false, 20f, 0f))
+    }
+
     @Test fun accelerationAndBounds() {
         g.onSingleFingerDrag(2f, 0f, 1440, 3200)
         g.onSingleFingerDrag(40f, 0f, 1440, 3200)

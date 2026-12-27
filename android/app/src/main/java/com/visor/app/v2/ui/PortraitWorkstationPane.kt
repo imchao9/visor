@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.visor.app.v2.engine.AppShortcutCatalog
 import com.visor.app.v2.engine.GestureInputController
+import com.visor.app.v2.engine.TrackpadAxis
 import com.visor.app.v2.engine.VisorV2UiState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -83,7 +84,8 @@ import kotlin.math.hypot
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun PortraitWorkstationPane(
+internal fun PortraitWorkstationPane(
+    latch: DragLatch,
     state: VisorV2UiState,
     gestures: GestureInputController,
     videoViewportSize: IntSize,
@@ -108,6 +110,7 @@ fun PortraitWorkstationPane(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val tapSlopPx = with(density) { 14.dp.toPx() }
+    val holdSlop = padHoldSlopPx(tapSlopPx, density.density)
     val profile = remember(state.frontAppBundleId, state.frontAppName) {
         AppShortcutCatalog.resolve(state.frontAppBundleId, state.frontAppName)
     }
@@ -115,11 +118,14 @@ fun PortraitWorkstationPane(
     var trackpadSize by remember { mutableStateOf(IntSize.Zero) }
     var lastTapMs by remember { mutableLongStateOf(0L) }
     var shortcutSheetOpen by remember { mutableStateOf(false) }
-    var edgeScrollingActive by remember { mutableStateOf(false) }
+    var activeEdge by remember { mutableStateOf<TrackpadAxis?>(null) }
     var flingJob by remember { mutableStateOf<Job?>(null) }
 
-    DisposableEffect(Unit) {
-        onDispose { flingJob?.cancel() }
+    DisposableEffect(latch, trackpadSize, videoViewportSize) {
+        onDispose {
+            flingJob?.cancel()
+            latch.release()
+        }
     }
 
     Box(
@@ -143,28 +149,47 @@ fun PortraitWorkstationPane(
                     .background(HybridColors.ObsidianSurface)
                     .border(1.dp, HybridColors.HairlineBorder, RoundedCornerShape(22.dp))
                     .onSizeChanged { trackpadSize = it }
-                    .pointerInput(trackpadSize, videoViewportSize) {
+                    .pointerInput(trackpadSize, videoViewportSize, latch) {
                         val tw = trackpadSize.width.coerceAtLeast(1).toFloat()
                         val th = trackpadSize.height.coerceAtLeast(1).toFloat()
 
                         awaitEachGesture {
-                            val firstDown = awaitFirstDown(requireUnconsumed = false)
+                            val firstDown = awaitFirstDown()
                             onTrackpadDown()
                             flingJob?.cancel()
                             flingJob = null
+                            activeEdge = null
+                            gestures.resetScrollRemainder()
                             if (shortcutSheetOpen) shortcutSheetOpen = false
                             val downPos = firstDown.position
-                            val downTime = System.currentTimeMillis()
-                            val startedInScrollEdge = downPos.x >= tw * 0.84f && downPos.y >= th * 0.16f
-                            val isDoubleTapHold = !startedInScrollEdge && (downTime - lastTapMs) <= 260L
+                            val downTime = firstDown.uptimeMillis
+                            val rightEdge = downPos.x >= tw * 0.84f && downPos.y >= th * 0.16f
+                            val bottomEdge = downPos.y >= th * 0.84f
+                            val startedInScrollEdge = rightEdge || bottomEdge
+                            val reposition = latch.onPadDown(startedInScrollEdge)
+                            val press = PadPress(if (startedInScrollEdge) 4f else holdSlop)
+                            val isDoubleTapHold = !startedInScrollEdge && !reposition && lastTapMs > 0L &&
+                                downTime - lastTapMs in 0L..320L
+                            lastTapMs = 0L
 
                             var maxPointers = 1
                             var totalMoved = 0f
                             var lastPos = downPos
                             var lastMoveMs = downTime
-                            var scrollVelYPxPerMs = 0f
+                            var edgeVelocity = 0f
                             var dragStarted = false
-                            var edgeScrollLocked = false
+                            var axis: TrackpadAxis? = if (rightEdge || bottomEdge) null else TrackpadAxis.Cursor
+                            var twoFingerPan = Offset.Zero
+                            var twoFingerScrolling = false
+                            var holdArmed = false
+                            var anchor = downPos
+                            var nextFrame = 0L
+                            var upTime = downTime
+                            fun moveDrag(delta: Offset) {
+                                gestures.onDoubleTapHoldMove(delta.x, delta.y, tw, th)
+                                gestures.followCursorIfZoomed(videoViewportSize.width.toFloat(), videoViewportSize.height.toFloat())
+                                onCursorActivity()
+                            }
 
                             if (isDoubleTapHold) {
                                 dragStarted = true
@@ -173,15 +198,42 @@ fun PortraitWorkstationPane(
                             }
 
                             while (true) {
-                                val ev = awaitPointerEvent()
+                                val now = android.os.SystemClock.uptimeMillis()
+                                val step = if (dragStarted) edgeStep(lastPos, tw, th, 0.12f) else Offset.Zero
+                                val wait = when {
+                                    step != Offset.Zero -> nextFrame - now
+                                    !startedInScrollEdge && !reposition && !dragStarted && !holdArmed ->
+                                        press.waitMs(now - downTime, totalMoved, maxPointers)
+                                    else -> null
+                                }
+                                val ev = selectionEvent(wait) {
+                                    if (dragStarted || reposition) gestures.onDoubleTapHoldEnd()
+                                    latch.release()
+                                    activeEdge = null
+                                }
+                                if (ev == null) {
+                                    if (step != Offset.Zero) {
+                                        moveDrag(step)
+                                        nextFrame = android.os.SystemClock.uptimeMillis() + 16L
+                                    } else {
+                                        holdArmed = true
+                                        anchor = lastPos
+                                        HybridHaptics.click(context)
+                                        onActionFeedback("● 已锁定选字 · 拖动选择")
+                                    }
+                                    continue
+                                }
                                 val active = ev.changes.filter { it.pressed }
                                 val count = active.size
                                 if (count > maxPointers) maxPointers = count
-                                if (count == 0) break
+                                if (count == 0) {
+                                    upTime = ev.changes.first().uptimeMillis
+                                    break
+                                }
 
                                 if (count == 1 && maxPointers == 1) {
                                     val ch = active.first()
-                                    val nowMs = System.currentTimeMillis()
+                                    val nowMs = ch.uptimeMillis
                                     val dt = (nowMs - lastMoveMs).coerceAtLeast(1L).toFloat()
                                     val d = ch.position - lastPos
                                     lastPos = ch.position
@@ -189,26 +241,34 @@ fun PortraitWorkstationPane(
                                     totalMoved += hypot(d.x, d.y)
 
                                     if (ch.positionChanged()) {
-                                        if (startedInScrollEdge && !dragStarted &&
-                                            (edgeScrollLocked || (totalMoved > 6f && abs(d.y) >= abs(d.x) * 0.9f))
-                                        ) {
-                                            // Right-edge 16% strip -> single-thumb silky Mac scrolling!
-                                            edgeScrollLocked = true
-                                            edgeScrollingActive = true
-                                            gestures.onTwoFingerScroll(0f, d.y * 1.45f)
-                                            val instVy = (d.y * 1.45f) / dt
-                                            scrollVelYPxPerMs = scrollVelYPxPerMs * 0.55f + instVy * 0.45f
-                                        } else if (dragStarted) {
-                                            gestures.onDoubleTapHoldMove(d.x, d.y, tw, th)
-                                            if (videoViewportSize.width > 0 && videoViewportSize.height > 0) {
-                                                gestures.followCursorIfZoomed(
-                                                    videoViewportSize.width.toFloat(),
-                                                    videoViewportSize.height.toFloat()
-                                                )
+                                        var motion = d
+                                        if (axis == null) {
+                                            motion = ch.position - downPos
+                                            if (motion.getDistance() < viewConfiguration.touchSlop) {
+                                                ch.consume()
+                                                continue
                                             }
-                                            onCursorActivity()
-                                        } else if (totalMoved > 4f) {
-                                            gestures.onSingleFingerDrag(d.x, d.y, tw, th)
+                                            axis = TrackpadAxis.resolve(bottomEdge, rightEdge, motion.x, motion.y)
+                                        }
+                                        val direction = axis
+                                        if (direction != TrackpadAxis.Cursor) {
+                                            activeEdge = direction
+                                            val horizontal = direction == TrackpadAxis.Horizontal
+                                            val distance = (if (horizontal) motion.x else motion.y) * 1.45f
+                                            gestures.onEdgeScroll(direction, distance)
+                                            val velocity = (if (horizontal) d.x else d.y) * 1.45f / dt
+                                            edgeVelocity = edgeVelocity * 0.55f + velocity * 0.45f
+                                        } else if (dragStarted) {
+                                            moveDrag(d)
+                                        } else if (holdArmed || reposition) {
+                                            val travel = ch.position - anchor
+                                            if (travel.getDistance() > 3.5f) {
+                                                if (!reposition) gestures.onDoubleTapHoldStart()
+                                                dragStarted = true
+                                                moveDrag(travel)
+                                            }
+                                        } else if (press.moveCursor(totalMoved)) {
+                                            gestures.onSingleFingerDrag(motion.x, motion.y, tw, th)
                                             if (videoViewportSize.width > 0 && videoViewportSize.height > 0) {
                                                 gestures.followCursorIfZoomed(
                                                     videoViewportSize.width.toFloat(),
@@ -219,31 +279,38 @@ fun PortraitWorkstationPane(
                                         }
                                         ch.consume()
                                     }
-                                } else if (count == 2) {
-                                    if (dragStarted) {
+                                } else if (count >= 2) {
+                                    latch.release()
+                                    if (dragStarted || reposition) {
                                         gestures.onDoubleTapHoldEnd()
                                         dragStarted = false
                                     }
-                                    edgeScrollingActive = false
+                                    activeEdge = null
+                                    if (count != 2) continue
                                     val pan = ev.calculatePan()
                                     totalMoved += hypot(pan.x, pan.y)
-                                    if (hypot(pan.x, pan.y) > 2f) {
-                                        gestures.onTwoFingerScroll(pan.x, pan.y)
+                                    twoFingerPan += pan
+                                    if (twoFingerScrolling || twoFingerPan.getDistance() >= viewConfiguration.touchSlop) {
+                                        twoFingerScrolling = true
+                                        gestures.onTwoFingerScroll(twoFingerPan.x, twoFingerPan.y)
+                                        twoFingerPan = Offset.Zero
                                     }
                                     active.forEach { it.consume() }
                                 }
                             }
 
-                            edgeScrollingActive = false
+                            activeEdge = null
 
-                            // Launch smooth 60fps inertial fling coast after fast single-thumb flick on the right scroll strip!
-                            if (edgeScrollLocked) {
-                                val launchVy = scrollVelYPxPerMs.coerceIn(-4.5f, 4.5f)
-                                if (abs(launchVy) > 0.28f) {
+                            val direction = axis
+                            if (maxPointers == 1 && direction != null && direction != TrackpadAxis.Cursor) {
+                                lastTapMs = 0L
+                                if (upTime - lastMoveMs > 100L) return@awaitEachGesture
+                                val launchVelocity = edgeVelocity.coerceIn(-4.5f, 4.5f)
+                                if (abs(launchVelocity) > 0.28f) {
                                     flingJob = scope.launch {
-                                        var v = launchVy
+                                        var v = launchVelocity
                                         while (abs(v) > 0.06f) {
-                                            gestures.onTwoFingerScroll(0f, v * 16f)
+                                            gestures.onEdgeScroll(direction, v * 16f)
                                             v *= 0.89f
                                             delay(16L)
                                         }
@@ -253,16 +320,31 @@ fun PortraitWorkstationPane(
                             }
 
                             if (dragStarted) {
-                                gestures.onDoubleTapHoldEnd()
-                                onSelectionTriggered()
+                                latch.lift(onSelectionTriggered)
+                                return@awaitEachGesture
+                            }
+                            if (reposition) {
+                                if (maxPointers == 1) {
+                                    gestures.onDoubleTapHoldEnd()
+                                    onSelectionTriggered()
+                                }
                                 return@awaitEachGesture
                             }
 
-                            val elapsed = System.currentTimeMillis() - downTime
-                            if (totalMoved <= tapSlopPx && elapsed <= 320L) {
+                            if (press.cursorMoving) return@awaitEachGesture
+                            val elapsed = upTime - downTime
+                            if (maxPointers == 1 && !startedInScrollEdge && SelectionHold.PAD.rightClick(elapsed) &&
+                                (holdArmed || totalMoved <= holdSlop)
+                            ) {
+                                gestures.onTwoFingerTap()
+                                onCursorActivity()
+                                HybridHaptics.click(context)
+                                return@awaitEachGesture
+                            }
+                            if (!twoFingerScrolling && totalMoved <= tapSlopPx && elapsed <= 320L) {
                                 if (maxPointers == 1) {
                                     gestures.onSingleTap()
-                                    lastTapMs = System.currentTimeMillis()
+                                    lastTapMs = upTime
                                     onCursorActivity()
                                     HybridHaptics.tick(context)
                                 } else if (maxPointers == 2) {
@@ -285,14 +367,20 @@ fun PortraitWorkstationPane(
                     val topY = size.height * 0.28f
                     val botY = size.height * 0.78f
                     val ticks = 9
-                    val tickColor = if (edgeScrollingActive) {
+                    val tickColor = if (activeEdge == TrackpadAxis.Vertical) {
                         HybridColors.LeicaRed.copy(alpha = 0.75f)
                     } else {
                         Color(0x22FFFFFF)
                     }
+                    val bottomColor = if (activeEdge == TrackpadAxis.Horizontal) {
+                        HybridColors.LeicaRed.copy(alpha = 0.75f)
+                    } else Color(0x22FFFFFF)
                     for (i in 0..ticks) {
                         val y = topY + (botY - topY) * (i.toFloat() / ticks)
                         val w = if (i == ticks / 2) 7.dp.toPx() else 4.dp.toPx()
+                        val x = size.width * (0.25f + 0.5f * i / ticks)
+                        val bottom = size.height - 9.dp.toPx()
+                        drawLine(bottomColor, Offset(x, bottom - w), Offset(x, bottom), 1.dp.toPx())
                         drawLine(
                             color = tickColor,
                             start = Offset(rulerX - w, y),
@@ -444,37 +532,10 @@ fun PortraitWorkstationPane(
                         .align(Alignment.BottomCenter)
                         .padding(bottom = 12.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Color(0xEB0B0C0E))
-                            .border(1.dp, HybridColors.HairlineStrong, RoundedCornerShape(999.dp))
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        listOf(
-                            "复制 ⌘C" to "cmd+c",
-                            "粘贴 ⌘V" to "cmd+v",
-                            "全选 ⌘A" to "cmd+a"
-                        ).forEach { (label, combo) ->
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable {
-                                        HybridHaptics.tick(context)
-                                        onSendHotkey(combo)
-                                        onActionFeedback(label)
-                                        onDismissSelectionBar()
-                                    }
-                                    .padding(horizontal = 11.dp, vertical = 5.dp)
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = HybridTypography.Whisper.copy(fontSize = 11.5.sp)
-                                )
-                            }
-                        }
+                    SelectionActions(latch) { label, combo ->
+                        onSendHotkey(combo)
+                        onActionFeedback(label)
+                        onDismissSelectionBar()
                     }
                 }
             }

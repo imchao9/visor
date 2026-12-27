@@ -6,6 +6,10 @@ import kotlinx.coroutines.flow.update
 import kotlin.math.exp
 import kotlin.math.hypot
 
+internal fun pointerGain(speed: Float, action: String): Float =
+    if (action == "mouse_drag") 0.72f + 0.88f * (1f - exp(-speed * 18f))
+    else 1.05f + 0.75f * (1f - exp(-speed * 22f))
+
 class GestureInputController(
     private val state: MutableStateFlow<VisorV2UiState>,
     private val send: (ComputerUseActionDto) -> Unit
@@ -30,7 +34,7 @@ class GestureInputController(
             before.desktopHeight.coerceAtLeast(1).toFloat()).coerceIn(0.4f, 3.0f)
         // Smooth isotropic Magic Trackpad feel: identical physical travel in X and Y, gentle acceleration.
         val speed = hypot(dx, dy) / ref
-        val gain = 1.05f + 0.75f * (1f - exp(-speed * 22f))
+        val gain = pointerGain(speed, action)
         val normDx = (dx * gain) / (ref * desktopAspect.coerceAtLeast(1f))
         val normDy = (dy * gain) / ref
         val x = (before.cursorNormX + normDx).coerceIn(0f, 1f)
@@ -239,6 +243,14 @@ class GestureInputController(
         dragging = false
     }
 
+    internal fun onEdgeScroll(axis: TrackpadAxis, distance: Float) {
+        when (axis) {
+            TrackpadAxis.Horizontal -> onTwoFingerScroll(distance, 0f)
+            TrackpadAxis.Vertical -> onTwoFingerScroll(0f, distance)
+            TrackpadAxis.Cursor -> return
+        }
+    }
+
     fun onTwoFingerScroll(dxPx: Float, dyPx: Float) {
         // Axis-dominant dampening eliminates diagonal wobble when scrolling vertically/horizontally
         val absX = kotlin.math.abs(dxPx)
@@ -440,5 +452,21 @@ class GestureInputController(
     fun onHotkey(combo: String) {
         val keys = combo.split('+').map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         if (keys.isNotEmpty()) send(ComputerUseActionDto("hotkey", keys = keys))
+    }
+}
+
+internal enum class TrackpadAxis {
+    Horizontal, Vertical, Cursor;
+
+    companion object {
+        // Decide once from the initial displacement, including the shared bottom-right corner.
+        fun resolve(bottom: Boolean, right: Boolean, dx: Float, dy: Float): TrackpadAxis {
+            val horizontal = kotlin.math.abs(dx) > kotlin.math.abs(dy)
+            return when {
+                horizontal && bottom -> Horizontal
+                !horizontal && right -> Vertical
+                else -> Cursor
+            }
+        }
     }
 }

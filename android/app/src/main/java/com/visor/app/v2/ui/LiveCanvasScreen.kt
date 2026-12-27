@@ -112,7 +112,6 @@ import com.visor.app.v2.engine.TouchMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.pow
@@ -298,6 +297,9 @@ fun LiveCanvasScreen(
     var viewportPanLocked by remember { mutableStateOf(false) }
     val canvasScope = rememberCoroutineScope()
     var canvasFlingJob by remember { mutableStateOf<Job?>(null) }
+    val latch = remember(gestures, state.phase, state.activeNodeId, state.mode, state.touchMode) {
+        DragLatch(canvasScope, gestures::onDoubleTapHoldEnd)
+    }
     val zoomPill = remember { ZoomPillState(canvasScope, state.zoomScale) }
     LaunchedEffect(state.zoomScale) {
         zoomPill.onZoomChanged(state.zoomScale)
@@ -441,18 +443,19 @@ fun LiveCanvasScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(state.mode, state.touchMode, imeDockOpen, viewportSize, viewportPanLocked) {
+                .pointerInput(latch, imeDockOpen, viewportSize, viewportPanLocked) {
                     val vw = viewportSize.width.coerceAtLeast(1).toFloat()
                     val vh = viewportSize.height.coerceAtLeast(1).toFloat()
 
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        latch.release()
                         zoomPill.dismiss()
                         canvasFlingJob?.cancel()
                         canvasFlingJob = null
                         gestures.resetScrollRemainder()
                         val downPos = firstDown.position
-                        val downTime = System.currentTimeMillis()
+                        val downTime = firstDown.uptimeMillis
                         if (quickActionsOpen) quickActionsOpen = false
 
                         // If floating keyboard is open and user taps or swipes the desktop above it:
@@ -497,6 +500,9 @@ fun LiveCanvasScreen(
                         var dragActive = false
                         var viewportPanning = false
                         var holdArmed = false
+                        var holdAnchor = downPos
+                        var nextFrame = 0L
+                        var upTime = downTime
                         var edgeBackFired = false
                         var pinchLocked = false
                         var twoFingerScrollLocked = false
@@ -524,25 +530,32 @@ fun LiveCanvasScreen(
                         }
 
                         while (true) {
-                            val elapsed = System.currentTimeMillis() - downTime
-                            val waitMs = if (isDirect && maxPointers == 1 && !holdArmed && !dragActive &&
-                                totalMoved <= tapSlopPx
-                            ) {
-                                (480L - elapsed).coerceAtLeast(10L)
-                            } else {
-                                Long.MAX_VALUE
+                            val now = android.os.SystemClock.uptimeMillis()
+                            val step = if (isDirect && dragActive && gestures.isViewportZoomed()) {
+                                edgeStep(lastSinglePos, vw, vh, 0.11f)
+                            } else Offset.Zero
+                            val wait = when {
+                                step != Offset.Zero -> nextFrame - now
+                                isDirect && !holdArmed && !edgeBackFired && singleFingerAxis == 0 ->
+                                    SelectionHold.DIRECT.waitMs(now - downTime, totalMoved, tapSlopPx, maxPointers)
+                                else -> null
                             }
-
-                            val event = if (waitMs < Long.MAX_VALUE) {
-                                withTimeoutOrNull(waitMs) { awaitPointerEvent() }
-                            } else {
-                                awaitPointerEvent()
+                            val event = selectionEvent(wait) {
+                                if (dragActive) gestures.onDoubleTapHoldEnd()
+                                activeReticlePos = null
                             }
-
                             if (event == null) {
-                                // Hold 480ms stationary -> crisp haptic click arms drag-to-select (or release for right-click!)
-                                if (isDirect && maxPointers == 1 && totalMoved <= tapSlopPx && !holdArmed) {
+                                if (step != Offset.Zero) {
+                                    if (gestures.onViewportPan(-step.x, -step.y, vw, vh)) {
+                                        gestures.screenToDesktopNorm(lastSinglePos.x, lastSinglePos.y, vw, vh)?.let { (nx, ny) ->
+                                            gestures.onDirectDragMove(nx, ny)
+                                        }
+                                    }
+                                    nextFrame = android.os.SystemClock.uptimeMillis() + 16L
+                                } else {
+                                    // Hold 260ms stationary -> crisp haptic click arms drag-to-select (or release after 480ms for right-click!)
                                     holdArmed = true
+                                    holdAnchor = lastSinglePos
                                     rippleCenter = downPos
                                     rippleStamp = System.currentTimeMillis()
                                     activeReticlePos = downPos
@@ -554,11 +567,18 @@ fun LiveCanvasScreen(
                             val activeChanges = event.changes.filter { it.pressed }
                             val count = activeChanges.size
                             if (count > maxPointers) maxPointers = count
-                            if (count == 0) break
+                            if (count == 0) {
+                                upTime = event.changes.first().uptimeMillis
+                                break
+                            }
+                            if (count > 1) {
+                                holdArmed = false
+                                activeReticlePos = null
+                            }
 
                             if (count == 1) {
                                 val change = activeChanges.first()
-                                val nowMs = System.currentTimeMillis()
+                                val nowMs = change.uptimeMillis
                                 val dtMs = (nowMs - lastSingleMs).coerceAtLeast(1L).toFloat()
                                 val delta = change.position - lastSinglePos
                                 lastSinglePos = change.position
@@ -574,7 +594,7 @@ fun LiveCanvasScreen(
                                     if (isDirect) {
                                         if (holdArmed) {
                                             // Held briefly then dragged -> smooth 1-finger text selection / window drag!
-                                            if (!dragActive && totalMoved > tapSlopPx * 0.45f) {
+                                            if (!dragActive && (lastSinglePos - holdAnchor).getDistance() > tapSlopPx * 0.45f) {
                                                 dragActive = true
                                                 gestures.screenToDesktopNorm(downPos.x, downPos.y, vw, vh)?.let { (nx, ny) ->
                                                     gestures.onDirectDragStart(nx, ny)
@@ -597,7 +617,9 @@ fun LiveCanvasScreen(
                                             actionFeedbackStamp = System.currentTimeMillis()
                                             HybridHaptics.click(context)
                                             if (back.isSingleKey) onSendKey(back.combo) else onSendHotkey(back.combo)
-                                        } else if (totalMoved > scrollStartPx && !edgeBackFired) {
+                                        } else if (!edgeBackFired && (singleFingerAxis != 0 ||
+                                            startsScroll(hypot(totalDx, totalDy), scrollStartPx, tapSlopPx, stepDist / dtMs))
+                                        ) {
                                             val zoomed = gestures.isViewportZoomed()
                                             if (singleFingerAxis == 0) {
                                                 singleFingerAxis = when {
@@ -750,7 +772,7 @@ fun LiveCanvasScreen(
 
                         // Native 60fps inertial fling after fast 1-finger vertical Mac scroll
                         if (singleFingerAxis == 1 && !dragActive && !holdArmed &&
-                            (System.currentTimeMillis() - lastSingleMs) <= 80L
+                            (android.os.SystemClock.uptimeMillis() - lastSingleMs) <= 80L
                         ) {
                             val launchVy = velYPxPerMs.coerceIn(-4.2f, 4.2f)
                             if (abs(launchVy) > 0.25f) {
@@ -786,16 +808,20 @@ fun LiveCanvasScreen(
                             return@awaitEachGesture
                         }
 
-                        if (holdArmed) {
-                            // Held briefly without dragging -> right-click menu right under finger!
+                        val durationMs = upTime - downTime
+                        if (singleFingerAxis != 0) return@awaitEachGesture
+                        if (isDirect && maxPointers == 1 && (holdArmed ||
+                                SelectionHold.DIRECT.waitMs(durationMs, totalMoved, tapSlopPx, maxPointers) == 0L)
+                        ) {
+                            // Held without dragging -> right-click menu right under finger only after 480ms!
+                            val rightClick = SelectionHold.DIRECT.rightClick(durationMs)
                             gestures.screenToDesktopNorm(downPos.x, downPos.y, vw, vh)?.let { (nx, ny) ->
-                                gestures.onDirectRightClick(nx, ny)
+                                if (rightClick) gestures.onDirectRightClick(nx, ny) else gestures.onDirectTap(nx, ny)
                             }
-                            HybridHaptics.voiceStart(context)
+                            lastTapTimeMs = 0L
+                            if (rightClick) HybridHaptics.voiceStart(context)
                             return@awaitEachGesture
                         }
-
-                        val durationMs = System.currentTimeMillis() - downTime
 
                         if (totalMoved <= tapSlopPx && durationMs <= 480L) {
                             if (maxPointers == 1) {
@@ -808,13 +834,13 @@ fun LiveCanvasScreen(
                                             selectionBarStamp = now
                                         } else {
                                             gestures.onDirectTap(nx, ny)
-                                            lastTapTimeMs = now
+                                            lastTapTimeMs = upTime
                                             lastTapPos = downPos
                                         }
                                     }
                                 } else {
                                     gestures.onSingleTap()
-                                    lastTapTimeMs = now
+                                    lastTapTimeMs = upTime
                                     lastTapPos = downPos
                                     cursorActiveUntil = now + 1200L
                                 }
@@ -940,6 +966,7 @@ fun LiveCanvasScreen(
                 }
 
                 PortraitWorkstationPane(
+                    latch = latch,
                     state = state,
                     gestures = gestures,
                     videoViewportSize = viewportSize,
@@ -1434,36 +1461,9 @@ fun LiveCanvasScreen(
                 .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.statusBars))
                 .padding(top = 12.dp)
         ) {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xE00B0C0E))
-                    .border(1.dp, HybridColors.HairlineStrong, RoundedCornerShape(999.dp))
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                listOf(
-                    "复制 ⌘C" to "cmd+c",
-                    "粘贴 ⌘V" to "cmd+v",
-                    "全选 ⌘A" to "cmd+a"
-                ).forEach { (label, combo) ->
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable {
-                                HybridHaptics.tick(context)
-                                onSendHotkey(combo)
-                                showSelectionBar = false
-                            }
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = label,
-                            style = HybridTypography.Whisper.copy(fontSize = 12.sp)
-                        )
-                    }
-                }
+            SelectionActions(latch) { _, combo ->
+                onSendHotkey(combo)
+                showSelectionBar = false
             }
         }
 
@@ -1551,7 +1551,7 @@ fun LiveCanvasScreen(
                     GuideItemRow(
                         icon = Icons.Rounded.TouchApp,
                         title = "指哪点哪 · 滑动滚屏 · 按住拖选",
-                        desc = "轻点点击、单指直接滑屏滚动；按住微震后拖动即可划选文字并弹复制条，按住松手为右键"
+                        desc = "轻点点击、单指直接滑屏滚动；按住微震后拖动即可划选文字并弹复制条，原地按住约半秒松手为右键"
                     )
                     GuideItemRow(
                         icon = Icons.Rounded.ZoomIn,
@@ -1709,5 +1709,35 @@ private fun QuickMacActionChip(
             ),
             maxLines = 1
         )
+    }
+}
+
+@Composable
+internal fun SelectionActions(latch: DragLatch, onAction: (String, String) -> Unit) {
+    val context = LocalContext.current
+    Row(
+        modifier = Modifier
+            .widthIn(max = 320.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xEB0B0C0E))
+            .border(1.dp, HybridColors.HairlineStrong, RoundedCornerShape(999.dp))
+            .padding(horizontal = 6.dp, vertical = 4.dp)
+    ) {
+        listOf("复制 ⌘C" to "cmd+c", "剪切 ⌘X" to "cmd+x", "粘贴 ⌘V" to "cmd+v", "全选 ⌘A" to "cmd+a")
+            .forEach { (label, combo) ->
+                Box(
+                    modifier = Modifier.weight(1f).clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            HybridHaptics.click(context)
+                            latch.release()
+                            onAction(label, combo)
+                        }
+                        .padding(vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(label, style = HybridTypography.Whisper, maxLines = 1)
+                }
+            }
     }
 }

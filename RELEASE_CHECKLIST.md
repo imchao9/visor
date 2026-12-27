@@ -9,3 +9,5 @@
 - [ ] Set ANDROID_KEYSTORE_BASE64, ANDROID_STORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD for GitHub distribution. Without these the runner uses a temporary debug identity and later installs may require uninstalling the old build.
 - [ ] For local macOS distribution set VISOR_SIGN_IDENTITY to an installed signing identity. CI defaults to ad hoc signing without notarization. Verify the app, daemon and capture signatures before distribution.
 - [ ] Inspect all three release assets and obtain approval before pushing a version tag. The release workflow publishes on v* tags.
+- [ ] DEF-119 Check bottom horizontal and right vertical scrolling, corner axis lock and two-finger slow scrolling without right-click.
+- [ ] DEF-120 Run SelectionGestureTest. Check slow pointer motion, press drift, a second contact at 220 ms followed by a 180 ms pause, and a single mouse_up on tap, interruption or before a selection shortcut.
