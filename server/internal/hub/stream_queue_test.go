@@ -57,6 +57,11 @@ func TestScreenFrameQueueEvictionAndKeyframeRecovery(t *testing.T) {
 		t.Fatalf("expected %s, got %s", protocol.MsgRemoteStreamKeyframe, kfEnv.Type)
 	}
 
+	<-app.screenSend
+	if sent, dropped := app.enqueueScreenFrame(nil, false); sent || !dropped {
+		t.Fatal("orphan accepted")
+	}
+
 	// Fresh IDR keyframe must evict all stale P-frames so viewer jumps straight to real-time.
 	h.BroadcastScreenFrame(protocol.WSEnvelope{Type: protocol.EventRemoteScreen, NodeID: "node_1", Payload: json.RawMessage(`{"key_frame":true,"frame":6}`)}, true)
 	if got := len(app.screenSend); got != 1 {
@@ -68,6 +73,10 @@ func TestScreenFrameQueueEvictionAndKeyframeRecovery(t *testing.T) {
 	}
 	if string(latest.Payload) != `{"key_frame":true,"frame":6}` {
 		t.Fatalf("unexpected latest frame payload: %s", string(latest.Payload))
+	}
+
+	if sent, dropped := app.enqueueScreenFrame(nil, false); !sent || dropped {
+		t.Fatal("chain did not resume")
 	}
 
 	// Control queue still intact.

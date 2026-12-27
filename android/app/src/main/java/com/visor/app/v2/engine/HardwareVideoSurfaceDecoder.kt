@@ -35,7 +35,7 @@ internal class HardwareVideoSurfaceDecoder(
     }
 
     private val queue = ArrayBlockingQueue<FecFrameAssembler.Frame>(8)
-    private val needKey = AtomicBoolean(true)
+    private val overflow = AtomicBoolean()
     @Volatile private var closed = false
     @Volatile private var codec: MediaCodec? = null
     private val submitter = Thread({ runSubmit() }, "VisorVideoIn").apply {
@@ -53,7 +53,7 @@ internal class HardwareVideoSurfaceDecoder(
             queue.offer(frame)
         } else {
             queue.clear()
-            needKey.set(true)
+            overflow.set(true)
             recovery(false)
         }
     }
@@ -104,22 +104,27 @@ internal class HardwareVideoSurfaceDecoder(
             }
             renderer = drainThread
 
+            val chain = ReferenceChainGuard()
             while (!closed) {
                 val frame = queue.poll(20, TimeUnit.MILLISECONDS) ?: continue
-                if (needKey.get()) {
-                    if (!frame.key) continue
-                    needKey.set(false)
+                if (overflow.getAndSet(false)) chain.reset()
+                if (!chain.accepts(frame.id, frame.key)) {
+                    // Keep an already queued IDR and its valid successors.
+                    while (true) {
+                        val head = queue.peek() ?: break
+                        if (head.key) break
+                        queue.remove(head)
+                    }
+                    recovery(false)
+                    continue
                 }
                 val input = mc.dequeueInputBuffer(16_000)
                 if (input < 0) {
-                    // Hardware momentarily busy: keep pipeline intact; if this was a keyframe re-request
-                    if (frame.key) {
-                        needKey.set(true)
-                        recovery(false)
-                    }
+                    chain.reset()
+                    recovery(false)
                     continue
                 }
-                val buffer = mc.getInputBuffer(input) ?: continue
+                val buffer = checkNotNull(mc.getInputBuffer(input))
                 buffer.clear()
                 buffer.put(frame.bytes)
                 mc.queueInputBuffer(
@@ -129,6 +134,7 @@ internal class HardwareVideoSurfaceDecoder(
                     System.nanoTime() / 1000L,
                     if (frame.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 )
+                chain.submitted(frame.id)
             }
         } catch (_: Exception) {
             if (!closed) recovery(true)
@@ -174,5 +180,20 @@ internal class HardwareVideoSurfaceDecoder(
         submitter.interrupt()
         renderer?.interrupt()
         queue.clear()
+    }
+}
+
+internal class ReferenceChainGuard {
+    private var lastSubmittedId: Int? = null
+
+    fun reset() { lastSubmittedId = null }
+    fun submitted(id: Int) { lastSubmittedId = id }
+
+    fun accepts(id: Int, key: Boolean): Boolean {
+        val last = lastSubmittedId
+        // Int subtraction wraps modulo 2^32, matching the wire sequence.
+        if (key || (last != null && id - last == 1)) return true
+        reset()
+        return false
     }
 }

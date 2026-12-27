@@ -38,6 +38,7 @@ type wsClient struct {
 	conn         *websocket.Conn
 	send         chan []byte
 	screenSend   chan []byte
+	dropUntilKey bool
 	screenSubs   map[string]time.Time
 	closeOnce    sync.Once
 	closed       bool
@@ -204,42 +205,32 @@ func (c *wsClient) enqueueScreenFrame(data []byte, isKeyFrame bool) (sent bool, 
 	if c.closed {
 		return false, false
 	}
-	if c.screenSend == nil {
-		if !isKeyFrame && len(c.send) >= 4 {
-			return false, true
-		}
-		select {
-		case c.send <- data:
-			return true, false
-		default:
-			return false, !isKeyFrame
-		}
+	if !isKeyFrame && c.dropUntilKey {
+		return false, true
 	}
-	if isKeyFrame {
-		for {
+	ch := c.screenSend
+	limit := screenQueueMaxPFrames
+	if ch == nil {
+		// Never drain the shared control channel.
+		ch, limit = c.send, 4
+	} else if isKeyFrame {
+		for len(ch) > 0 {
 			select {
-			case <-c.screenSend:
+			case <-ch:
 			default:
-				goto pushKey
 			}
 		}
-	pushKey:
+	}
+	if isKeyFrame || len(ch) < limit {
 		select {
-		case c.screenSend <- data:
+		case ch <- data:
+			c.dropUntilKey = false
 			return true, false
 		default:
-			return false, false
 		}
 	}
-	if len(c.screenSend) >= screenQueueMaxPFrames {
-		return false, true
-	}
-	select {
-	case c.screenSend <- data:
-		return true, false
-	default:
-		return false, true
-	}
+	c.dropUntilKey = true
+	return false, true
 }
 
 type nodeAgentSnapshot struct {

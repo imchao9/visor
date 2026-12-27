@@ -158,13 +158,49 @@ func TestRelayHostURLAndBitrateClamp(t *testing.T) {
 	if !strings.HasPrefix(u, "wss://relay.example.com/ws/node-relay?") || !strings.Contains(u, "token=tok123") || !strings.Contains(u, "session_id=sess-9") {
 		t.Fatalf("unexpected relay host url: %s", u)
 	}
-	if got := clampRelayBitrate(22000, true); got != relayDefaultBitrateAudio {
-		t.Fatalf("expected audio-capped bitrate %d, got %d", relayDefaultBitrateAudio, got)
-	}
-	if got := clampRelayBitrate(22000, false); got != relayDefaultBitrateNoAudio {
-		t.Fatalf("expected no-audio-capped bitrate %d, got %d", relayDefaultBitrateNoAudio, got)
+	for _, tc := range []struct {
+		req, want int
+		audio     bool
+	}{
+		{0, 6100, true}, {0, 6500, false}, {12000, 12000, true}, {22000, 18000, false}, {400, 1000, true},
+	} {
+		if got := clampRelayBitrate(tc.req, tc.audio); got != tc.want {
+			t.Errorf("rate %d got %d want %d", tc.req, got, tc.want)
+		}
 	}
 	if got := clampRelayBitrate(400, true); got != relayMinBitrateKbps {
 		t.Fatalf("expected min clamp %d, got %d", relayMinBitrateKbps, got)
+	}
+}
+
+func TestRelayVideoQueueLossAndRecovery(t *testing.T) {
+	var q relayVideoQueue
+	ch := make(chan relayOutMsg, 4)
+	kf := make(chan struct{}, 1)
+	start := time.Now()
+	send := func(ms int, key bool) {
+		q.sendVideo(ch, kf, []byte{byte(ms)}, key, start.Add(time.Duration(ms)*time.Millisecond))
+	}
+	for i := 0; i < 5; i++ {
+		send(0, false)
+	}
+	if len(kf) != 1 || !q.dropUntilKey {
+		t.Fatal("no immediate local IDR request")
+	}
+	<-kf
+	<-ch
+	send(119, false)
+	if len(ch) != 3 || len(kf) != 0 {
+		t.Fatal("orphan or early retry")
+	}
+	send(120, false)
+	if len(kf) != 1 {
+		t.Fatal("missing retry")
+	}
+	send(240, false)
+	send(241, true)
+	send(242, false)
+	if len(ch) != 2 || (<-ch).data[0] != 241 || (<-ch).data[0] != 242 {
+		t.Fatal("bad IDR recovery")
 	}
 }

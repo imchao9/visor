@@ -28,13 +28,14 @@ type relayFrame struct {
 }
 
 type relayPeer struct {
-	conn      *websocket.Conn
-	ctrlCh    chan relayFrame
-	videoCh   chan relayFrame
-	done      chan struct{}
-	closeOnce sync.Once
-	mu        sync.Mutex
-	closed    bool
+	conn         *websocket.Conn
+	ctrlCh       chan relayFrame
+	videoCh      chan relayFrame
+	done         chan struct{}
+	closeOnce    sync.Once
+	mu           sync.Mutex
+	closed       bool
+	dropUntilKey bool
 }
 
 func newRelayPeer(conn *websocket.Conn) *relayPeer {
@@ -77,11 +78,13 @@ func (p *relayPeer) sendCtrl(msgType int, data []byte) bool {
 // keyframes drain stale queued frames; full P-frame queues drop cleanly and signal dropped=true.
 func (p *relayPeer) sendVideo(data []byte, isKey bool) (sent bool, dropped bool) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.closed {
-		p.mu.Unlock()
 		return false, false
 	}
-	p.mu.Unlock()
+	if !isKey && p.dropUntilKey {
+		return false, true
+	}
 	if isKey {
 		for {
 			select {
@@ -93,6 +96,7 @@ func (p *relayPeer) sendVideo(data []byte, isKey bool) (sent bool, dropped bool)
 	pushKey:
 		select {
 		case p.videoCh <- relayFrame{msgType: websocket.BinaryMessage, data: data}:
+			p.dropUntilKey = false
 			return true, false
 		case <-p.done:
 			return false, false
@@ -106,6 +110,7 @@ func (p *relayPeer) sendVideo(data []byte, isKey bool) (sent bool, dropped bool)
 	case <-p.done:
 		return false, false
 	default:
+		p.dropUntilKey = true
 		return false, true
 	}
 }
@@ -152,14 +157,14 @@ func (p *relayPeer) writePump() {
 }
 
 type relaySession struct {
-	id         string
-	nodeID     string
-	mu         sync.Mutex
-	viewer     *relayPeer
-	host       *relayPeer
+	id          string
+	nodeID      string
+	mu          sync.Mutex
+	viewer      *relayPeer
+	host        *relayPeer
 	earlyToHost []relayFrame
-	lastPLIAt  time.Time
-	closed     bool
+	lastPLIAt   time.Time
+	closed      bool
 }
 
 func (s *relaySession) closeAll() {
@@ -237,7 +242,7 @@ func (s *relaySession) forwardHostToViewer(msgType int, data []byte) {
 		if dropped && h != nil {
 			s.mu.Lock()
 			now := time.Now()
-			shouldPLI := now.Sub(s.lastPLIAt) >= 900*time.Millisecond
+			shouldPLI := now.Sub(s.lastPLIAt) >= 150*time.Millisecond
 			if shouldPLI {
 				s.lastPLIAt = now
 			}

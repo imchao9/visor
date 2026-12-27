@@ -11,3 +11,4 @@
 - [ ] Inspect all three release assets and obtain approval before pushing a version tag. The release workflow publishes on v* tags.
 - [ ] DEF-119 Check bottom horizontal and right vertical scrolling, corner axis lock and two-finger slow scrolling without right-click.
 - [ ] DEF-120 Run SelectionGestureTest. Check slow pointer motion, press drift, a second contact at 220 ms followed by a 180 ms pause, and a single mouse_up on tap, interruption or before a selection shortcut.
+- [ ] DEF-121 Run ReferenceChainTest and the relay and screen queue tests. Verify fast dragging and scrolling over UDP and a self-hosted relay under packet loss. Check that playback resumes on a keyframe, audio and input remain responsive, and each mode uses its configured bitrate.

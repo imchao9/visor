@@ -22,11 +22,11 @@ const (
 	relayTypeAudio = 0x02
 	relayTypeMic   = 0x03
 
-	// Cloud relay bitrate bounds tuned for 3.1 Mbps server egress while preserving native 4K HEVC sharpness.
-	relayMinBitrateKbps        = 800
-	relayMaxBitrateKbps        = 2650
-	relayDefaultBitrateAudio   = 2050
-	relayDefaultBitrateNoAudio = 2500
+	// Defaults apply only when the viewer does not specify a target.
+	relayMinBitrateKbps        = 1000
+	relayMaxBitrateKbps        = 18000
+	relayDefaultBitrateAudio   = 6100
+	relayDefaultBitrateNoAudio = 6500
 	relayMaxFPS                = 60
 )
 
@@ -64,7 +64,7 @@ func clampRelayBitrate(requested int, audio bool) int {
 	if audio {
 		capRate = relayDefaultBitrateAudio
 	}
-	if requested <= 0 || requested > capRate {
+	if requested <= 0 {
 		requested = capRate
 	}
 	if requested < relayMinBitrateKbps {
@@ -126,7 +126,8 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 		log.Printf("[relay] connected to cloud 4K relay session=%s", sessionID)
 
 		ctrlCh := make(chan relayOutMsg, 64)
-		videoCh := make(chan relayOutMsg, 2)
+		videoCh := make(chan relayOutMsg, 4)
+		var video relayVideoQueue
 		done := make(chan struct{})
 		var doneOnce sync.Once
 		closeDone := func() {
@@ -145,24 +146,6 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 			default:
 			}
 		}
-		sendVideo := func(data []byte, isKey bool) {
-			if isKey {
-				for {
-					select {
-					case <-videoCh:
-					default:
-						goto push
-					}
-				}
-			}
-		push:
-			select {
-			case videoCh <- relayOutMsg{msgType: websocket.BinaryMessage, data: data}:
-			case <-done:
-			default:
-			}
-		}
-
 		// Dedicated writer prioritizing control/audio over video frames.
 		go func() {
 			ticker := time.NewTicker(20 * time.Second)
@@ -262,6 +245,13 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 			curtain = pipe
 			capCancel = cCancel
 			kfCh = kCh
+			video = relayVideoQueue{}
+			for len(videoCh) > 0 {
+				select {
+				case <-videoCh:
+				default:
+				}
+			}
 			bitrateCh = bCh
 			wireDisplay = disp
 			activeFPS = fps
@@ -321,7 +311,9 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 					curRate := activeBitrate
 					capMu.Unlock()
 					return runCapture(cCtx, disp, fps, curRate, width, opts, pipe, kCh, bCh, onDisplay, onApp, func(au []byte, flags byte) bool {
-						if cCtx.Err() != nil {
+						capMu.Lock()
+						defer capMu.Unlock()
+						if cCtx.Err() != nil || kfCh != kCh {
 							return false
 						}
 						if flags == 0x80 {
@@ -341,7 +333,7 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 						binary.BigEndian.PutUint32(pkt[1:5], seq)
 						pkt[5] = flags
 						copy(pkt[6:], au)
-						sendVideo(pkt, (flags&0x01) != 0)
+						video.sendVideo(videoCh, kCh, pkt, flags&0x01 != 0, time.Now())
 						return true
 					})
 				})
@@ -488,4 +480,40 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 			}
 		}
 	}()
+}
+
+// The capture lock serializes producers and session changes. The writer only drains ch.
+type relayVideoQueue struct {
+	dropUntilKey bool
+	lastLocalKF  time.Time
+}
+
+func (q *relayVideoQueue) sendVideo(ch chan relayOutMsg, kf chan struct{}, data []byte, key bool, now time.Time) {
+	msg := relayOutMsg{msgType: websocket.BinaryMessage, data: data}
+	if key {
+		for {
+			select {
+			case <-ch:
+			default:
+				ch <- msg
+				q.dropUntilKey = false
+				return
+			}
+		}
+	}
+	if !q.dropUntilKey {
+		select {
+		case ch <- msg:
+			return
+		default:
+			q.dropUntilKey = true
+		}
+	} else if now.Sub(q.lastLocalKF) < 120*time.Millisecond {
+		return
+	}
+	q.lastLocalKF = now
+	select {
+	case kf <- struct{}{}:
+	default:
+	}
 }

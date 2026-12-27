@@ -85,7 +85,7 @@ internal class VisorStreamEngine(
     }, onVoice)
     private val pli = PliRequests()
     private val failed = AtomicBoolean()
-    private val assembler = FecFrameAssembler { pli.networkLoss() }
+    private val assembler = FecFrameAssembler { pli.networkLoss(); sendPendingPli() }
     private var decoder: HardwareVideoSurfaceDecoder? = null
     private var bound: Surface? = null
     @Volatile private var player: LowLatencyAudioPlayer? = null
@@ -271,14 +271,19 @@ internal class VisorStreamEngine(
         return "$wsBase/ws/relay?node_id=$encodedId"
     }
 
-    private fun relayTargetBitrate(mode: StreamMode = settings.mode): Int {
-        // Maximize native 4K HEVC text/UI sharpness within 3.1 Mbps cloud server egress without TCP bloat.
-        val audioAllowance = if (muted) 0 else 400
-        return when (mode) {
-            StreamMode.OFFICE -> 2450 - audioAllowance
-            StreamMode.CINEMA -> 2600 - audioAllowance
-            StreamMode.GAME -> 2300 - audioAllowance
-        }.coerceIn(1200, 2600)
+    private fun relayTargetBitrate(mode: StreamMode = settings.mode) = relayBudget(mode, muted)
+
+    private fun sendPendingPli() {
+        val ws = activeRelayWs
+        val udp = activeUdpSocket
+        if (ws == null && udp == null) return
+        pli.sendIfDue(now()) {
+            if (ws != null) ws.send("PLI $activeRelayToken")
+            else if (udp != null && !udp.isClosed && wire != null) {
+                udp.sendBytes("PLI $token".toByteArray())
+                true
+            } else false
+        }
     }
 
     override fun run() {
@@ -312,7 +317,6 @@ internal class VisorStreamEngine(
                     var nextPing = started
                     var lastReply = started
                     var sampled = started
-                    var lastPli = started - 500
                     var confirmAt = Long.MAX_VALUE
                     var resumeProbeSentAt = -1L
                     var resumeReplyDeadline = Long.MAX_VALUE
@@ -385,10 +389,7 @@ internal class VisorStreamEngine(
                                     pli.sync()
                                 }
                                 bindDecoder()
-                                if (pli.consume(time - lastPli >= 150)) {
-                                    socket.sendBytes("PLI $token".toByteArray())
-                                    lastPli = time
-                                }
+                                sendPendingPli()
                                 if (time - sampled >= 1000) {
                                     sample(socket, time, time - sampled)
                                     sampled = time
@@ -598,7 +599,6 @@ internal class VisorStreamEngine(
         var nextHello = started + 2200
         var nextPing = started + 1500
         var sampled = started
-        var lastPli = started - 500
         var resumeProbeSentAt = -1L
         var resumeReplyDeadline = Long.MAX_VALUE
         try {
@@ -705,10 +705,7 @@ internal class VisorStreamEngine(
                         pli.sync()
                     }
                     bindDecoder()
-                    if (pli.consume(time - lastPli >= 250)) {
-                        activeWs.send("PLI $relayTok")
-                        lastPli = time
-                    }
+                    sendPendingPli()
                     if (time - sampled >= 1000) {
                         val dt = (time - sampled).coerceAtLeast(1)
                         val fps = (frames * 1000f / dt).toInt()
@@ -809,7 +806,7 @@ internal class VisorStreamEngine(
         if (current == null || config.codec != codec) return
         bound = current
         decoder = HardwareVideoSurfaceDecoder(current, config, settings.fps) { fatal ->
-            if (fatal) failed.set(true) else pli.sync()
+            if (fatal) failed.set(true) else { pli.sync(); sendPendingPli() }
         }
         pli.surfaceBound()
     }
@@ -895,19 +892,36 @@ internal class VisorStreamEngine(
     }
 }
 
+internal fun relayBudget(mode: StreamMode, muted: Boolean): Int {
+    val budget = when (mode) {
+        StreamMode.OFFICE -> 6500
+        StreamMode.GAME -> 8000
+        StreamMode.CINEMA -> 12000
+    }
+    return (budget - if (muted) 0 else 400).coerceIn(1500, 16000)
+}
+
 /** Network loss is reported by the assembler. Surface and codec resyncs are local. */
 internal class PliRequests {
+    private var lastSent: Long? = null
+
+    @Synchronized fun sendIfDue(now: Long, send: () -> Boolean) {
+        val last = lastSent
+        if (!consume(last == null || now - last >= 120)) return
+        if (runCatching(send).getOrDefault(false)) lastSent = now else sync()
+    }
+
     private val rebound = AtomicBoolean()
     private val local = AtomicBoolean()
     private var loss = false
     private var repairs = 0
 
     fun sync() = local.set(true)
-    fun networkLoss() { loss = true }
+    @Synchronized fun networkLoss() { loss = true }
 
     fun surfaceBound() = rebound.set(true)
 
-    fun consume(intervalElapsed: Boolean = true): Boolean {
+    @Synchronized fun consume(intervalElapsed: Boolean = true): Boolean {
         val urgent = rebound.getAndSet(false)
         if (!urgent && !intervalElapsed) return false
         val sync = local.getAndSet(false) || urgent
@@ -917,7 +931,7 @@ internal class PliRequests {
         return true
     }
 
-    fun takeRepairs(): Int = repairs.also { repairs = 0 }
+    @Synchronized fun takeRepairs(): Int = repairs.also { repairs = 0 }
 }
 
 internal class BitrateController {

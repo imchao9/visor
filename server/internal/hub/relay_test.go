@@ -52,7 +52,19 @@ func TestRelaySessionEarlyBufferAndKeyframeEviction(t *testing.T) {
 		t.Fatal("expected throttled PLI when P-frame queue saturated")
 	}
 
-	// Keyframe must immediately evict all 3 stale P-frames and occupy slot 0 alone
+	<-viewer.videoCh
+	sess.lastPLIAt = time.Now()
+	sess.forwardHostToViewer(websocket.BinaryMessage, pFrame)
+	if len(viewer.videoCh) != relayVideoQueueCap-1 || len(host.ctrlCh) != 0 {
+		t.Fatal("orphan frame or premature PLI after overflow")
+	}
+	sess.lastPLIAt = time.Now().Add(-151 * time.Millisecond)
+	sess.forwardHostToViewer(websocket.BinaryMessage, pFrame)
+	if len(host.ctrlCh) != 1 {
+		t.Fatal("missing retry PLI")
+	}
+
+	// Keyframe must immediately evict stale frames.
 	kFrame := []byte{relayMsgTypeVideo, 0, 0, 0, 9, 0x01, 0xff}
 	sess.forwardHostToViewer(websocket.BinaryMessage, kFrame)
 	if len(viewer.videoCh) != 1 {
@@ -61,6 +73,10 @@ func TestRelaySessionEarlyBufferAndKeyframeEviction(t *testing.T) {
 	got := <-viewer.videoCh
 	if got.data[5] != 0x01 {
 		t.Fatalf("expected keyframe flags 0x01, got 0x%02x", got.data[5])
+	}
+
+	if sent, dropped := viewer.sendVideo(pFrame, false); !sent || dropped {
+		t.Fatal("chain did not resume")
 	}
 
 	// Audio frames must route to ctrlCh, never blocked by videoCh
