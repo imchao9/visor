@@ -11,13 +11,31 @@ class AdaptiveAudioBufferTest {
         repeat(ms) { buf.offer(oneMs) }
     }
 
+    @Test fun imaPrimesTwoPacketsAndWaitsWhileHalStillHasAudio() {
+        val buf = AdaptiveAudioBuffer()
+        val packet = ShortArray(960) { 42 }
+        buf.offer(packet, packetMs = 10)
+        assertEquals(20, buf.currentTargetMs())
+        assertFalse(buf.read(fiveMsBlock))
+        buf.offer(packet, packetMs = 10)
+        repeat(4) { assertTrue(buf.read(fiveMsBlock)) }
+        for (ms in 0..9) assertTrue(canWaitForAudio(ms, 960L, ms * 48))
+        buf.offer(packet, packetMs = 10)
+        repeat(2) { assertTrue(buf.read(fiveMsBlock)) }
+        assertEquals(20, buf.currentTargetMs())
+        assertTrue(canWaitForAudio(6, 720L, 288))
+        assertFalse(canWaitForAudio(12, 960L, 0))
+        assertFalse(canWaitForAudio(1, 720L, 480))
+        assertTrue(canWaitForAudio(1, (1L shl 32) + 480, -1))
+    }
+
     @Test fun primesAtBaselineAndReadsSmoothly() {
         val buf = AdaptiveAudioBuffer()
-        pushMs(buf, 30)
+        pushMs(buf, 5)
         assertFalse(buf.read(fiveMsBlock))
         pushMs(buf, 5)
         assertTrue(buf.read(fiveMsBlock))
-        assertEquals(30, buf.bufferedMs())
+        assertEquals(5, buf.bufferedMs())
     }
 
     @Test fun expandsCushionOnWifiJitterAndUnderrun() {

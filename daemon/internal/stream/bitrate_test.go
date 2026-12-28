@@ -128,15 +128,15 @@ done
 		t.Fatal("missing authenticated curtain receipt", err)
 	}
 	send(client, "BITRATE fixture 99999")
-	wait("B 45000")
+	wait("B 32000")
 	send(client, "BITRATE fixture 400")
-	wait("B 1500")
+	wait("B 2000")
 	send(client, "PLI fixture")
 	wait("K")
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, _ := os.ReadFile("events")
-	if s.activeBitrate != 1500 || first != s.keyFrameCh || strings.Count(string(b), "start ") != 1 || !strings.HasSuffix(string(b), "B 21000\nC ?\nC 1\nB 45000\nB 1500\nK\n") {
+	if s.activeBitrate != 2000 || first != s.keyFrameCh || strings.Count(string(b), "start ") != 1 || !strings.HasSuffix(string(b), "B 21000\nC ?\nC 1\nB 32000\nB 2000\nK\n") {
 		t.Fatalf("unexpected capture history %q", b)
 	}
 }

@@ -5,6 +5,66 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FecFrameAssemblerTest {
+    @Test fun twoMiBIdrSpansSlowNetworkAndShortCodecBuffers() {
+        val au = ByteArray(2 * 1024 * 1024) { (it * 7).toByte() }
+        val count = (au.size + 1179) / 1180
+        val assembler = FecFrameAssembler { fail("premature expiry") }
+        var frame: FecFrameAssembler.Frame? = null
+        repeat(count) { i ->
+            val len = minOf(1180, au.size - 1180 * i)
+            val packet = ByteBuffer.allocate(14 + len).putInt(0x494e5354).putInt(1)
+                .putShort(i.toShort()).putShort(count.toShort()).put(3).put(1)
+                .put(au, i * 1180, len).array()
+            frame = assembler.accept(packet, i * 500L / count)
+        }
+        val idr = checkNotNull(frame)
+        assertTrue(idr.key)
+        assertArrayEquals(au, idr.bytes)
+        val out = ByteBuffer.allocate(au.size)
+        assertTrue(submitAccessUnit(idr.bytes, true, { 256 * 1024 - 1 }) { offset, count, partial ->
+            assertEquals(offset + count < au.size, partial)
+            out.put(idr.bytes, offset, count)
+        })
+        assertArrayEquals(au, out.array())
+        assertFalse(submitAccessUnit(au, true, { 0 }) { _, _, _ -> fail() })
+        assertTrue(runCatching {
+            submitAccessUnit(au, true, { if (it == 0) 1 else 0 }) { _, _, _ -> }
+        }.isFailure)
+    }
+
+    @Test fun unsupportedPartialAndEmptyNeverReachCodecOrAdvanceReference() {
+        val chain = ReferenceChainGuard()
+        var submissions = 0
+        var acquisitions = 0
+        var requests = 0
+        var rate = 32000
+        val abr = BitrateController()
+        fun submit(id: Int, size: Int) {
+            val complete = submitAccessUnit(ByteArray(size), false, { acquisitions++; 1024 }) { _, count, partial ->
+                assertFalse(partial)
+                assertEquals(size, count)
+                submissions++
+            }
+            chain.finish(id, complete) {
+                requests++
+                rate = abr.next(rate, 32000, 0, 1f, id * 200L)
+            }
+        }
+        chain.submitted(1)
+        submit(2, 2 * 1024 * 1024)
+        assertFalse(chain.accepts(3, false))
+        assertEquals(20800, rate)
+        submit(4, 0)
+        assertFalse(chain.accepts(5, false))
+        assertEquals(1, acquisitions)
+        assertEquals(0, submissions)
+        assertEquals(2, requests)
+        assertTrue(chain.accepts(6, true))
+        submit(6, 1024)
+        assertEquals(1, submissions)
+        assertTrue(chain.accepts(7, false))
+    }
+
     private val parts = List(7) { i -> ByteArray(if (i == 6) 13 else 1180) { (it + i).toByte() } }
     private val expected = parts.fold(byteArrayOf()) { all, part -> all + part }
 

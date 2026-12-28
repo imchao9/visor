@@ -18,6 +18,7 @@ const (
 	relayMsgTypeAudio = 0x02
 	relayMsgTypeMic   = 0x03
 
+	relayHostReadLimit = (8 << 20) + 6 // capture AU plus relay type, sequence and flags
 	relayVideoQueueCap = 3
 	relayCtrlQueueCap  = 64
 )
@@ -36,6 +37,7 @@ type relayPeer struct {
 	mu           sync.Mutex
 	closed       bool
 	dropUntilKey bool
+	onSlow       func()
 }
 
 func newRelayPeer(conn *websocket.Conn) *relayPeer {
@@ -143,8 +145,16 @@ func (p *relayPeer) writePump() {
 				return
 			}
 		case f := <-p.videoCh:
+			var watch *time.Timer
+			if p.onSlow != nil {
+				watch = time.AfterFunc(100*time.Millisecond, p.onSlow)
+			}
 			_ = p.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
-			if err := p.conn.WriteMessage(f.msgType, f.data); err != nil {
+			err := p.conn.WriteMessage(f.msgType, f.data)
+			if watch != nil {
+				watch.Stop()
+			}
+			if err != nil {
 				return
 			}
 		case <-ticker.C:
@@ -164,6 +174,7 @@ type relaySession struct {
 	host        *relayPeer
 	earlyToHost []relayFrame
 	lastPLIAt   time.Time
+	lastSlowAt  time.Time
 	closed      bool
 }
 
@@ -228,6 +239,15 @@ func (s *relaySession) attachHost(host *relayPeer) bool {
 	return true
 }
 
+func (s *relaySession) slow() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.host != nil && time.Since(s.lastSlowAt) >= 150*time.Millisecond {
+		s.lastSlowAt = time.Now()
+		s.host.sendCtrl(websocket.TextMessage, []byte("SLOW relay"))
+	}
+}
+
 func (s *relaySession) forwardHostToViewer(msgType int, data []byte) {
 	s.mu.Lock()
 	v := s.viewer
@@ -238,7 +258,11 @@ func (s *relaySession) forwardHostToViewer(msgType int, data []byte) {
 	}
 	if msgType == websocket.BinaryMessage && len(data) >= 6 && data[0] == relayMsgTypeVideo {
 		isKey := (data[5] & 0x01) != 0
+		backlog := isKey && len(v.videoCh) > 0
 		_, dropped := v.sendVideo(data, isKey)
+		if backlog {
+			s.slow()
+		}
 		if dropped && h != nil {
 			s.mu.Lock()
 			now := time.Now()
@@ -286,6 +310,7 @@ func (h *Hub) ServeRelayViewerWS(w http.ResponseWriter, r *http.Request) {
 		viewer: viewer,
 	}
 
+	viewer.onSlow = sess.slow
 	h.relayMu.Lock()
 	if h.relays == nil {
 		h.relays = make(map[string]*relaySession)
@@ -358,7 +383,7 @@ func (h *Hub) ServeRelayHostWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	conn.SetReadLimit(8 * 1024 * 1024)
+	conn.SetReadLimit(relayHostReadLimit)
 	_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
 	conn.SetPongHandler(func(string) error {
 		_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))

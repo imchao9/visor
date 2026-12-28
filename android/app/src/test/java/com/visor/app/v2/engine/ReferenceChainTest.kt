@@ -49,7 +49,7 @@ class ReferenceChainTest {
     }
 
     @Test fun relayBudgets() {
-        for ((mode, rate) in mapOf(StreamMode.OFFICE to 6500, StreamMode.GAME to 8000, StreamMode.CINEMA to 12000)) {
+        for ((mode, rate) in mapOf(StreamMode.OFFICE to 28000, StreamMode.GAME to 30000, StreamMode.CINEMA to 32000)) {
             assertEquals(rate, relayBudget(mode, true))
             assertEquals(rate - 400, relayBudget(mode, false))
         }

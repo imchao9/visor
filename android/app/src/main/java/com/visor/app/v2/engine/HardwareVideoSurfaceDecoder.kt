@@ -38,11 +38,11 @@ internal class HardwareVideoSurfaceDecoder(
     private val overflow = AtomicBoolean()
     @Volatile private var closed = false
     @Volatile private var codec: MediaCodec? = null
+    @Volatile private var renderer: Thread? = null
     private val submitter = Thread({ runSubmit() }, "VisorVideoIn").apply {
         priority = Thread.MAX_PRIORITY - 1
         start()
     }
-    @Volatile private var renderer: Thread? = null
 
     fun offer(frame: FecFrameAssembler.Frame) {
         if (closed) return
@@ -60,6 +60,7 @@ internal class HardwareVideoSurfaceDecoder(
 
     private fun runSubmit() {
         try {
+            if (closed || !target.isValid) return
             val mime = if (ack.codec == "hevc") MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
             // Lock Xiaomi 15 Ultra LTPO 1-120Hz AMOLED cleanly to exact stream FPS (eliminates 90Hz/30Hz pulldown micro-judder!)
             runCatching {
@@ -93,9 +94,17 @@ internal class HardwareVideoSurfaceDecoder(
             }
             val mc = MediaCodec.createByCodecName(requireNotNull(decoder(mime)).name)
             codec = mc
+            if (closed) return
+            val supportsPartial = runCatching {
+                mc.codecInfo.getCapabilitiesForType(mime)
+                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_PartialFrame)
+            }.getOrDefault(false)
+            if (closed) return
             mc.configure(format, target, null, 0)
             mc.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            if (closed) return
             mc.start()
+            if (closed) return
 
             // Dedicated output drain thread renders decoded frames immediately onto Surface with zero stall
             val drainThread = Thread({ runRender(mc) }, "VisorVideoOut").apply {
@@ -105,6 +114,10 @@ internal class HardwareVideoSurfaceDecoder(
             renderer = drainThread
 
             val chain = ReferenceChainGuard()
+            // MediaCodec has no cancelInputBuffer. Reuse a rejected slot for
+            // the next IDR instead of leaking an index or submitting junk.
+            var input = -1
+            var buffer: java.nio.ByteBuffer? = null
             while (!closed) {
                 val frame = queue.poll(20, TimeUnit.MILLISECONDS) ?: continue
                 if (overflow.getAndSet(false)) chain.reset()
@@ -118,30 +131,33 @@ internal class HardwareVideoSurfaceDecoder(
                     recovery(false)
                     continue
                 }
-                val input = mc.dequeueInputBuffer(16_000)
-                if (input < 0) {
-                    chain.reset()
-                    recovery(false)
-                    continue
+                val pts = System.nanoTime() / 1000L
+                val complete = submitAccessUnit(frame.bytes, supportsPartial, acquire = { offset ->
+                    if (input < 0) input = mc.dequeueInputBuffer(if (offset == 0) 16_000L else 100_000L)
+                    if (input < 0 || closed) 0 else {
+                        val slot = checkNotNull(mc.getInputBuffer(input))
+                        slot.clear()
+                        buffer = slot
+                        slot.remaining()
+                    }
+                }) { offset, count, partial ->
+                    checkNotNull(buffer).put(frame.bytes, offset, count)
+                    val flags = (if (partial) MediaCodec.BUFFER_FLAG_PARTIAL_FRAME else 0) or
+                        (if (frame.key && offset == 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                    mc.queueInputBuffer(input, 0, count, pts, flags)
+                    input = -1
+                    buffer = null
                 }
-                val buffer = checkNotNull(mc.getInputBuffer(input))
-                buffer.clear()
-                buffer.put(frame.bytes)
-                mc.queueInputBuffer(
-                    input,
-                    0,
-                    frame.bytes.size,
-                    System.nanoTime() / 1000L,
-                    if (frame.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                )
-                chain.submitted(frame.id)
+                chain.finish(frame.id, complete) { if (!closed) recovery(false) }
             }
         } catch (_: Exception) {
-            if (!closed) recovery(true)
+            if (!closed && target.isValid) recovery(true)
         } finally {
             closed = true
             renderer?.interrupt()
-            runCatching { renderer?.join(300L) }
+            // An interrupt during dequeue must not skip the renderer join.
+            Thread.interrupted()
+            renderer?.joinBounded(150)
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             codec = null
@@ -171,7 +187,7 @@ internal class HardwareVideoSurfaceDecoder(
                 }
             }
         } catch (_: Exception) {
-            if (!closed) recovery(true)
+            if (!closed && target.isValid) recovery(true)
         }
     }
 
@@ -180,7 +196,25 @@ internal class HardwareVideoSurfaceDecoder(
         submitter.interrupt()
         renderer?.interrupt()
         queue.clear()
+        // Only the submitter owns stop/release, in its finally block.
+        if (Thread.currentThread() !== renderer) submitter.joinBounded(450)
     }
+}
+
+internal fun Thread.joinBounded(timeoutMs: Long) {
+    if (this === Thread.currentThread()) return
+    val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+    var interrupted = false
+    while (isAlive) {
+        val left = deadline - System.nanoTime()
+        if (left <= 0) break
+        try {
+            join((left / 1_000_000L).coerceAtLeast(1))
+        } catch (_: InterruptedException) {
+            interrupted = true
+        }
+    }
+    if (interrupted) Thread.currentThread().interrupt()
 }
 
 internal class ReferenceChainGuard {
@@ -189,6 +223,13 @@ internal class ReferenceChainGuard {
     fun reset() { lastSubmittedId = null }
     fun submitted(id: Int) { lastSubmittedId = id }
 
+    inline fun finish(id: Int, complete: Boolean, requestRecovery: () -> Unit) {
+        if (complete) submitted(id) else {
+            reset()
+            requestRecovery()
+        }
+    }
+
     fun accepts(id: Int, key: Boolean): Boolean {
         val last = lastSubmittedId
         // Int subtraction wraps modulo 2^32, matching the wire sequence.
@@ -196,4 +237,24 @@ internal class ReferenceChainGuard {
         reset()
         return false
     }
+}
+
+// KEY_MAX_INPUT_SIZE is a hint. Never queue a fragment on an unadvertised codec.
+internal inline fun submitAccessUnit(
+    bytes: ByteArray, supportsPartial: Boolean, acquire: (Int) -> Int,
+    submit: (offset: Int, count: Int, partial: Boolean) -> Unit
+): Boolean {
+    if (bytes.isEmpty()) return false
+    var offset = 0
+    while (offset < bytes.size) {
+        val capacity = acquire(offset)
+        val remaining = bytes.size - offset
+        if (capacity <= 0 && offset == 0) return false
+        check(capacity > 0) // Mid-AU timeout requires codec recreation.
+        if (capacity < remaining && !supportsPartial) return false
+        val count = minOf(remaining, capacity)
+        submit(offset, count, count < remaining)
+        offset += count
+    }
+    return true
 }

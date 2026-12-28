@@ -1,5 +1,6 @@
 package com.visor.app.v2.engine
 
+import android.media.AudioFormat
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import kotlin.math.sin
@@ -8,6 +9,76 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ImaAdpcmCodecTest {
+    @Test fun missingPcmEncodingDefaultsToPcm16WithoutReadingAbsentKey() {
+        val encoding = opusPcmEncoding(false) { error("KEY_PCM_ENCODING is absent") }
+        assertEquals(AudioFormat.ENCODING_PCM_16BIT, encoding)
+        assertTrue(validOpusOutput(48000, 2, encoding))
+        assertFalse(validOpusOutput(48000, 2, opusPcmEncoding(true) { AudioFormat.ENCODING_PCM_FLOAT }))
+    }
+
+    @Test fun opusReadsOnlyAlignedStereoPcmInReportedWindow() {
+        val buf = ByteBuffer.allocateDirect(20).order(java.nio.ByteOrder.nativeOrder())
+        buf.position(4)
+        val expected = shortArrayOf(-32, 48, -123, 32767)
+        buf.asShortBuffer().put(expected)
+        buf.position(19)
+        assertArrayEquals(expected, readStereoPcm(buf, 4, 8))
+        assertEquals(19, buf.position())
+        for ((offset, size) in listOf(0 to 7, 0 to 6, -1 to 4, 16 to 8, Int.MAX_VALUE to 4)) {
+            assertTrue(runCatching { readStereoPcm(buf, offset, size) }.isFailure)
+        }
+        assertTrue(validOpusOutput(48000, 2, 2))
+        assertFalse(validOpusOutput(48000, 2, 4))
+        assertFalse(validOpusOutput(44100, 2, 2))
+        assertFalse(validOpusOutput(48000, 1, 2))
+    }
+
+    @Test fun opusFallbackStopsOnImaAckOrFirstValidPacketAndIsBounded() {
+        fun fallback() = StreamAudioSession().apply {
+            negotiated(true, true)
+            fallbackToIma()
+            assertFalse(allowOpus)
+            assertTrue(needsHello(0))
+            assertFalse(needsHello(499))
+        }
+        val lost = fallback()
+        val delayed = StreamProtocol.parseAck("ACK 1 640 480 V2 AUDIO=1 OPUS=1")!!
+        lost.negotiated(delayed.audio, delayed.opus)
+        assertTrue(lost.needsHello(500))
+        assertTrue(lost.needsHello(1000))
+        assertFalse(lost.needsHello(1500))
+        val ack = fallback()
+        val confirmed = StreamProtocol.parseAck("ACK 1 640 480 V2 AUDIO=1 OPUS=0")!!
+        ack.negotiated(confirmed.audio, confirmed.opus)
+        assertFalse(ack.needsHello(500))
+        val packet = fallback()
+        assertTrue(packet.acceptSequence(7, ima = true))
+        assertFalse(packet.needsHello(500))
+        val relay = StreamAudioSession()
+        relay.fallbackToIma()
+        assertTrue(relay.needsHello(0, reliable = true))
+        assertFalse(relay.needsHello(500, reliable = true))
+    }
+
+    @Test fun opusV2EnvelopeAndRollingUpgrade() {
+        val data = ByteBuffer.allocate(16).putInt(0x49415544).putInt(1)
+            .putShort(240).put(2).put(2).putInt(0xec010203.toInt()).array()
+        val direct = OpusPacket.parse(data, false)!!
+        val relay = OpusPacket.parse(byteArrayOf(4) + data, true)!!
+        assertEquals(1, relay.sequence)
+        assertArrayEquals(direct.bytes, relay.bytes)
+        assertEquals(19, OpusPacket.header().remaining())
+        assertEquals(48000, OpusPacket.header().getInt(12))
+        assertNull(ImaAdpcmCodec.decodeStereo(data))
+        assertNull(OpusPacket.parse(ImaAdpcmCodec.encodeStereo(ShortArray(960), 1), false))
+        assertNull(OpusPacket.parse(byteArrayOf(2) + data, true))
+        assertNull(OpusPacket.parse(data.copyOf(12), false))
+        assertNull(OpusPacket.parse(data.copyOf(1193), false))
+        assertNull(OpusPacket.parse(data.clone().apply { this[11] = 3 }, false))
+        assertTrue(StreamProtocol.hello("fixture", 1, 60, 28000, 3840, "hevc", true, true, "off", false)
+            .endsWith("opus=0"))
+    }
+
     private fun correlation(a: ShortArray, b: ShortArray): Double {
         fun dot(x: ShortArray, y: ShortArray) = x.indices.sumOf { x[it].toDouble() * y[it] }
         return dot(a, b) / sqrt(dot(a, a) * dot(b, b))

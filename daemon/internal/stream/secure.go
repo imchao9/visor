@@ -90,10 +90,12 @@ func (w *wireSession) open(p []byte) []byte {
 	return b
 }
 
-func (s *UDPServer) writeSecure(p []byte, peer *net.UDPAddr) {
+func (s *UDPServer) writeSecure(p []byte, peer *net.UDPAddr) bool {
 	if w := s.wire.Load(); w != nil && w.peer == peer.AddrPort() && len(p) > 0 {
-		_, _ = s.conn.WriteToUDP(w.seal(p), peer)
+		_, err := s.conn.WriteToUDP(w.seal(p), peer)
+		return err == nil
 	}
+	return false
 }
 
 func (s *UDPServer) readSecure(p []byte, peer *net.UDPAddr) []byte {

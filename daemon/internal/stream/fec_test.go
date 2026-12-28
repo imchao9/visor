@@ -8,7 +8,7 @@ import (
 
 func TestGroupedXORRecovery(t *testing.T) {
 	be := binary.BigEndian
-	for _, size := range []int{1, 1180, 1181, 3 * 1180, 4 * 1180, 4*1180 + 19, 7*1180 + 37, 10*1180 + 1} {
+	for _, size := range []int{1, 1180, 1181, 3 * 1180, 4 * 1180, 4*1180 + 19, 7*1180 + 37, 10*1180 + 1, 2 << 20} {
 		au := make([]byte, size)
 		for i := range au {
 			au[i] = byte(i*43 + i/17)

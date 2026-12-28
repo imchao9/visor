@@ -48,9 +48,9 @@ internal data class StreamSettings(
     fun bitrate(route: String): Int {
         val lan = route == "LAN"
         return when (mode) {
-            StreamMode.OFFICE -> if (lan) 28000 else 16000
-            StreamMode.CINEMA -> if (lan) 42000 else 22000
-            StreamMode.GAME -> if (lan) 38000 else 20000
+            StreamMode.OFFICE -> if (lan) 28000 else 24000
+            StreamMode.CINEMA -> 32000
+            StreamMode.GAME -> if (lan) 30000 else 28000
         }
     }
 }
@@ -84,16 +84,16 @@ internal class VisorStreamEngine(
         }
     }, onVoice)
     private val pli = PliRequests()
-    private val failed = AtomicBoolean()
+    private val failures = DecoderFailures()
     private val assembler = FecFrameAssembler { pli.networkLoss(); sendPendingPli() }
-    private var decoder: HardwareVideoSurfaceDecoder? = null
+    @Volatile private var decoder: HardwareVideoSurfaceDecoder? = null
     private var bound: Surface? = null
     @Volatile private var player: LowLatencyAudioPlayer? = null
     @Volatile private var ack: StreamProtocol.Ack? = null
     private var stats = TelemetryState()
     private var codec = "h264"
     private var targetRate = 0
-    private var rate = 0
+    @Volatile private var rate = 0
     private val sequence = AtomicLong(0L)
     private val inputTx = Executors.newSingleThreadExecutor { r ->
         Thread(r, "VisorInputTx").apply {
@@ -106,15 +106,19 @@ internal class VisorStreamEngine(
     @Volatile private var activeRelayToken: String = ""
     private var lastRttMs = -1
     private var jitterEma = 0f
-    private var pingAt = -1L
+    @Volatile private var pingAt = -1L
     private val audioSession = StreamAudioSession()
     @Volatile private var lastAudio = -1L
     private val frameLoss = FrameLoss()
-    private var awaitingVideoSince = -1L
+    @Volatile private var awaitingVideoSince = -1L
     private var retriedVideo = false
     private var frames = 0
     private var bytes = 0L
     private val adaptation = BitrateController()
+    private val pressure = AtomicBoolean()
+    private var feedbackAt = 0L
+    private var lastTimeout = -1L
+    @Volatile private var opus: OpusStereo? = null
     private var decodeFailures = 0
     private val pending = InputRetries()
     @Volatile private var currentRoute = "LAN"
@@ -126,7 +130,11 @@ internal class VisorStreamEngine(
     @Volatile var lossRate = 0f
         private set
 
-    fun attachSurface(value: Surface?) { surface = value }
+    @Synchronized fun attachSurface(value: Surface?) {
+        if (value !== surface && value != null && awaitingVideoSince >= 0) awaitingVideoSince = now()
+        surface = value
+        if (value == null || value !== bound) releaseDecoder()
+    }
     fun onForegroundResumed() {
         resumeProbePending = true
         pli.sync()
@@ -232,6 +240,7 @@ internal class VisorStreamEngine(
 
     fun close() {
         closed = true
+        attachSurface(null)
         activeUdpSocket = null
         activeRelayWs = null
         voice.stopListening()
@@ -248,7 +257,7 @@ internal class VisorStreamEngine(
     }.distinct()
 
     private fun hello(kbps: Int) = StreamProtocol.hello(token, settings.displayIndex.coerceAtLeast(1), settings.fps, kbps,
-        3840, codec, !muted, true, settings.vd).toByteArray()
+        3840, codec, !muted, true, settings.vd, audioSession.allowOpus).toByteArray()
 
     @Volatile private var wire: SecureWire? = null
     private fun DatagramSocket.sendBytes(data: ByteArray) {
@@ -358,40 +367,40 @@ internal class VisorStreamEngine(
                                 } else if (time - lastReply >= 6500) {
                                     return onError("直连已中断")
                                 }
-                                if (awaitingVideoSince >= 0 && time - awaitingVideoSince >= 4000) {
+                                if (surface?.isValid == true && awaitingVideoSince >= 0 && time - awaitingVideoSince >= 4000) {
                                     if (retriedVideo) return onError("Mac 未返回可解码的视频帧")
                                     retriedVideo = true
                                     awaitingVideoSince = time
                                     codec = "h264"
                                     releaseDecoder()
-                                    socket.sendBytes(hello(rate))
+                                    socket.sendBytes(hello(targetRate))
                                 }
                                 if (audioSession.needsHello(time) ||
                                     (time >= confirmAt && synchronized(pending) { pending.isEmpty() })) {
                                     // The Mac serves one peer. Reassert the winner after late racing HELLOs.
-                                    socket.sendBytes(hello(rate))
+                                    socket.sendBytes(hello(targetRate))
                                     confirmAt = Long.MAX_VALUE
                                 }
+                                feedback(time) { socket.sendBytes(it.toByteArray()) }
                                 if (time >= nextPing) {
                                     pingAt = time
                                     socket.sendBytes(StreamProtocol.ping(token, time).toByteArray())
-                                    nextPing = time + 1500
+                                    nextPing = time + 100
                                 }
                                 flushControls(socket, time)
                                 assembler.expire(time)
-                                if (failed.getAndSet(false)) {
-                                    releaseDecoder()
+                                if (takeDecoderFailure()) {
                                     if (codec == "hevc") {
                                         codec = "h264"
                                         awaitingVideoSince = time
-                                        socket.sendBytes(hello(rate))
+                                        socket.sendBytes(hello(targetRate))
                                     } else if (++decodeFailures >= 3) return onError("硬件解码失败")
                                     pli.sync()
                                 }
                                 bindDecoder()
                                 sendPendingPli()
                                 if (time - sampled >= 1000) {
-                                    sample(socket, time, time - sampled)
+                                    sample(time, time - sampled)
                                     sampled = time
                                 }
                             }
@@ -462,6 +471,7 @@ internal class VisorStreamEngine(
             activeRelayWs = null
             runCatching { inputTx.shutdownNow() }
             voice.stopListening()
+            opus?.close()
             player?.close()
             releaseDecoder()
         }
@@ -492,7 +502,7 @@ internal class VisorStreamEngine(
         rate = targetRate
 
         fun sendRelayHello(ws: WebSocket, c: String, kbps: Int) {
-            val line = StreamProtocol.hello(relayTok, settings.displayIndex.coerceAtLeast(1), relayFps, kbps, 3840, c, !muted, false, settings.vd)
+            val line = StreamProtocol.hello(relayTok, settings.displayIndex.coerceAtLeast(1), relayFps, kbps, 3840, c, !muted, false, settings.vd, audioSession.allowOpus)
             ws.send(line)
         }
 
@@ -520,14 +530,17 @@ internal class VisorStreamEngine(
                         negotiated(reply)
                         awaitingVideoSince = time
                     }
+                    line.startsWith("RATE ") -> hostRate(line)
                     line.startsWith("INACK ") -> line.substringAfter(' ').toLongOrNull()?.let { synchronized(pending) { pending.acknowledge(it) } }
                     line.startsWith("PONG") && pingAt >= 0 -> StreamProtocol.pongRtt(line, time, pingAt)?.let { rtt ->
+                        if (adaptation.badRtt(rtt)) pressure.set(true)
                         if (lastRttMs >= 0) {
                             val diff = kotlin.math.abs(rtt - lastRttMs).toFloat()
                             jitterEma = jitterEma * 0.7f + diff * 0.3f
                             player?.hintJitterMs(jitterEma.toInt())
                         }
                         lastRttMs = rtt
+                        pingAt = -1
                         stats = stats.copy(rttMs = rtt, jitterMs = jitterEma.toInt())
                         onStats(stats)
                     }
@@ -550,6 +563,7 @@ internal class VisorStreamEngine(
                 bytes += n
                 when (byteString[0].toInt() and 0xFF) {
                     0x01 -> {
+                        if (n == 6) return
                         val seq = ((byteString[1].toInt() and 0xFF) shl 24) or
                             ((byteString[2].toInt() and 0xFF) shl 16) or
                             ((byteString[3].toInt() and 0xFF) shl 8) or
@@ -564,12 +578,13 @@ internal class VisorStreamEngine(
                         bindDecoder()
                         decoder?.offer(FecFrameAssembler.Frame(seq, payload, key, ack?.display ?: 1))
                     }
+                    0x04 -> receiveOpus(byteString.toByteArray(), true, time)
                     0x02 -> {
                         val frame = byteString.toByteArray()
                         val samples = ImaAdpcmCodec.decodeRelayStereoAudio(frame) ?: return
-                        if (!audioSession.acceptSequence(ByteBuffer.wrap(frame).getInt(1))) return
+                        if (!audioSession.acceptSequence(ByteBuffer.wrap(frame).getInt(1), ima = true)) return
                         lastAudio = time
-                        player?.offer(samples)
+                        player?.offer(samples, packetMs = 10)
                     }
                 }
             }
@@ -597,7 +612,7 @@ internal class VisorStreamEngine(
         activeRelayWs = ws
         val started = now()
         var nextHello = started + 2200
-        var nextPing = started + 1500
+        var nextPing = started
         var sampled = started
         var resumeProbeSentAt = -1L
         var resumeReplyDeadline = Long.MAX_VALUE
@@ -617,7 +632,7 @@ internal class VisorStreamEngine(
                     }
                     if (time >= nextHello && activeWs != null) {
                         if (time - started >= 6000) codec = "h264"
-                        sendRelayHello(activeWs, codec, rate)
+                        sendRelayHello(activeWs, codec, targetRate)
                         nextHello = time + 2500
                     }
                 } else if (activeWs != null) {
@@ -640,7 +655,7 @@ internal class VisorStreamEngine(
                         errRef.compareAndSet(null, "云端 4K 连接超时断开")
                         break
                     }
-                    if (awaitingVideoSince >= 0 && time - awaitingVideoSince >= 5000) {
+                    if (surface?.isValid == true && awaitingVideoSince >= 0 && time - awaitingVideoSince >= 5000) {
                         if (retriedVideo) {
                             errRef.compareAndSet(null, "Mac 未返回可解码的 4K 视频帧")
                             break
@@ -649,30 +664,31 @@ internal class VisorStreamEngine(
                         awaitingVideoSince = time
                         codec = "h264"
                         releaseDecoder()
-                        sendRelayHello(activeWs, codec, rate)
+                        sendRelayHello(activeWs, codec, targetRate)
                     }
+                    feedback(time) { activeWs.send(it) }
                     if (time >= nextPing) {
                         pingAt = time
                         activeWs.send(StreamProtocol.ping(relayTok, time))
-                        nextPing = time + 1500
+                        nextPing = time + 100
                     }
                     val nextMode = pendingMode
                     if (nextMode != null) {
                         pendingMode = null
                         relayMode = nextMode
                         val desired = relayTargetBitrate(relayMode)
-                        targetRate = desired
-                        if (desired != rate) {
+                        if (desired != targetRate) {
+                            targetRate = desired
                             activeWs.send("BITRATE $relayTok $desired")
-                            rate = desired
+                            rate = if (ack?.abr == true) minOf(rate, desired) else desired
                             stats = stats.copy(targetBitrateMbps = rate / 1000f)
                             onStats(stats)
                         }
                     }
-                    if (audioSession.needsHello(time)) {
+                    if (audioSession.needsHello(time, reliable = true)) {
                         targetRate = relayTargetBitrate(relayMode)
-                        rate = targetRate
-                        sendRelayHello(activeWs, codec, rate)
+                        rate = if (ack?.abr == true) minOf(targetRate, 16000) else targetRate
+                        sendRelayHello(activeWs, codec, targetRate)
                     }
                     flushSky(time, relayTok) { activeWs.send(it) }
                     while (true) {
@@ -692,12 +708,11 @@ internal class VisorStreamEngine(
                         val line = "INPUT $relayTok ${gson.toJson(action)}"
                         if (line.length <= 8192) activeWs.send(line)
                     }
-                    if (failed.getAndSet(false)) {
-                        releaseDecoder()
+                    if (takeDecoderFailure()) {
                         if (codec == "hevc") {
                             codec = "h264"
                             awaitingVideoSince = time
-                            sendRelayHello(activeWs, codec, rate)
+                            sendRelayHello(activeWs, codec, targetRate)
                         } else if (++decodeFailures >= 3) {
                             errRef.compareAndSet(null, "硬件解码失败")
                             break
@@ -715,6 +730,7 @@ internal class VisorStreamEngine(
                         stats = stats.copy(
                             fps = fps,
                             bitrateMbps = mbps,
+                            targetBitrateMbps = rate / 1000f,
                             lossPercent = 0f,
                             audioActive = !muted && player?.active == true && time - lastAudio <= 2500
                         )
@@ -740,10 +756,10 @@ internal class VisorStreamEngine(
         if (nextMode != null) {
             pendingMode = null
             val desired = StreamSettings(nextMode, settings.preset, settings.landscape, settings.gameFps).bitrate(currentRoute)
-            targetRate = desired
-            if (desired != rate) {
+            if (desired != targetRate) {
+                targetRate = desired
                 socket.sendBytes(StreamProtocol.bitrate(token, desired))
-                rate = desired
+                rate = if (ack?.abr == true) minOf(rate, desired) else desired
                 stats = stats.copy(targetBitrateMbps = rate / 1000f)
                 onStats(stats)
             }
@@ -765,9 +781,10 @@ internal class VisorStreamEngine(
 
     private fun negotiated(reply: StreamProtocol.Ack) {
         if (reply != ack) releaseDecoder()
+        if (reply.abr && ack == null) rate = minOf(16000, targetRate)
         codec = reply.codec
         synchronized(this) {
-            audioSession.negotiated(reply.audio)
+            audioSession.negotiated(reply.audio, reply.opus)
             if (reply.audio) {
                 if (player == null) player = LowLatencyAudioPlayer()
                 player?.setMuted(muted)
@@ -775,6 +792,7 @@ internal class VisorStreamEngine(
             ack = reply
         }
         stats = stats.copy(
+            targetBitrateMbps = rate / 1000f,
             codecLabel = if (codec == "hevc") "HEVC" else "H.264",
             streamWidth = reply.width,
             streamHeight = reply.height,
@@ -791,10 +809,19 @@ internal class VisorStreamEngine(
     }
 
     @Synchronized
+    private fun takeDecoderFailure(): Boolean {
+        if (!failures.consume(!closed && bound === surface && surface?.isValid == true)) return false
+        releaseDecoder()
+        return true
+    }
+
+    @Synchronized
     private fun releaseDecoder() {
-        decoder?.close()
+        failures.detach()
+        val old = decoder
         decoder = null
         bound = null
+        old?.close()
     }
 
     @Synchronized
@@ -803,10 +830,15 @@ internal class VisorStreamEngine(
         if (current === bound) return
         releaseDecoder()
         val config = ack ?: return
-        if (current == null || config.codec != codec) return
+        if (closed || current == null || config.codec != codec) return
         bound = current
+        val binding = failures.bind()
         decoder = HardwareVideoSurfaceDecoder(current, config, settings.fps) { fatal ->
-            if (fatal) failed.set(true) else { pli.sync(); sendPendingPli() }
+            // This callback never takes the engine lock held during close/join.
+            if (failures.report(binding, !closed && current === surface && current.isValid, fatal) && !fatal) {
+                pressure.set(true)
+                pli.sync()
+            }
         }
         pli.surfaceBound()
     }
@@ -828,19 +860,22 @@ internal class VisorStreamEngine(
                 decoder?.offer(frame)
             }
             magic == 0x49415544 && n >= 12 -> {
+                if (data[11].toInt() == 2) return receiveOpus(data, false, time)
                 val seq = header.int
                 val samples = ImaAdpcmCodec.decodeStereo(data, n) ?: return
-                if (!audioSession.acceptSequence(seq)) return
+                if (!audioSession.acceptSequence(seq, ima = true)) return
                 lastAudio = time
-                player?.offer(samples)
+                player?.offer(samples, packetMs = 10)
             }
             n <= 512 -> {
                 val line = String(data, 0, n).trim()
                 when {
                     line == "CURTAIN 1" || line == "CURTAIN 0" -> onCurtain(line.endsWith("1"))
                     line.startsWith("ACK ") -> StreamProtocol.parseAck(line)?.let { negotiated(it) }
+                    line.startsWith("RATE ") -> hostRate(line)
                     line.startsWith("INACK ") -> line.substringAfter(' ').toLongOrNull()?.let { synchronized(pending) { pending.acknowledge(it) } }
                     line.startsWith("PONG") && pingAt >= 0 -> StreamProtocol.pongRtt(line, time, pingAt)?.let { rtt ->
+                        if (adaptation.badRtt(rtt)) pressure.set(true)
                         if (lastRttMs >= 0) {
                             val diff = kotlin.math.abs(rtt - lastRttMs).toFloat()
                             jitterEma = jitterEma * 0.7f + diff * 0.3f
@@ -865,13 +900,49 @@ internal class VisorStreamEngine(
         }
     }
 
-    private fun sample(socket: DatagramSocket, time: Long, elapsed: Long) {
-        lossRate = frameLoss.sample(frames)
-        val next = adaptation.next(rate, targetRate, pli.takeRepairs(), lossRate, time)
-        if (next != rate) {
-            socket.sendBytes(StreamProtocol.bitrate(token, next))
-            rate = next
+    private fun receiveOpus(data: ByteArray, relay: Boolean, time: Long) {
+        if (!audioSession.allowOpus || muted || closed || player == null) return
+        val packet = OpusPacket.parse(data, relay) ?: return
+        if (!audioSession.acceptSequence(packet.sequence)) return
+        if (opus == null) {
+            opus = OpusStereo({ player?.offer(it) }) {
+                audioSession.fallbackToIma()
+            }
         }
+        lastAudio = time
+        opus?.offer(packet)
+    }
+
+    private fun hostRate(line: String) {
+        val kbps = line.substringAfter(' ').toIntOrNull() ?: return
+        if (kbps in 2000..32000 && ack?.abr == true) rate = kbps
+    }
+
+    // Feedback runs independently of one-second HUD samples. The daemon owns
+    // the encoder loop. Older hosts only understand absolute BITRATE updates.
+    private fun feedback(time: Long, send: (String) -> Unit) {
+        val ping = pingAt
+        val timeout = ping >= 0 && time - ping >= 95
+        if (!pressure.get() && time < feedbackAt && (!timeout || ping == lastTimeout)) return
+        feedbackAt = time + 25
+        if (timeout) lastTimeout = ping
+        val slow = pressure.getAndSet(false) || timeout
+        val repairs = pli.takeRepairs()
+        val routeToken = if (activeRelayWs != null) activeRelayToken else token
+        if (ack?.abr == true) {
+            if (slow || repairs > 0) send("SLOW $routeToken")
+        } else {
+            val next = adaptation.next(rate, targetRate, repairs, if (slow) 1f else 0f, time)
+            if (next != rate) {
+                send("BITRATE $routeToken $next")
+                rate = next
+            }
+        }
+    }
+
+    private fun sample(time: Long, elapsed: Long) {
+        lossRate = frameLoss.sample(frames)
+        if (lossRate >= 0.04f) pressure.set(true)
         stats = stats.copy(
             fps = (frames * 1000L / elapsed).toInt(),
             targetFps = settings.fps,
@@ -894,11 +965,11 @@ internal class VisorStreamEngine(
 
 internal fun relayBudget(mode: StreamMode, muted: Boolean): Int {
     val budget = when (mode) {
-        StreamMode.OFFICE -> 6500
-        StreamMode.GAME -> 8000
-        StreamMode.CINEMA -> 12000
+        StreamMode.OFFICE -> 28000
+        StreamMode.GAME -> 30000
+        StreamMode.CINEMA -> 32000
     }
-    return (budget - if (muted) 0 else 400).coerceIn(1500, 16000)
+    return (budget - if (muted) 0 else 400).coerceIn(2000, 32000)
 }
 
 /** Network loss is reported by the assembler. Surface and codec resyncs are local. */
@@ -935,31 +1006,27 @@ internal class PliRequests {
 }
 
 internal class BitrateController {
-    private var stable = 0
-    private var bad = 0
-    private var nextAllowed = 0L
+    private var baseline = Int.MAX_VALUE
+    private var nextRise = 0L
+    private var nextDrop = 0L
 
-    // Called once per completed >= 1 s sample. Missing PONGs and idle time are not video loss.
+    fun badRtt(rtt: Int): Boolean {
+        baseline = minOf(baseline, rtt)
+        return rtt >= 120 || rtt >= baseline + 50
+    }
+
     fun next(rate: Int, target: Int, repairs: Int, lossRate: Float, nowMs: Long): Int {
-        if (repairs >= 3 || lossRate >= 0.04f) {
-            bad++
-            stable = 0
-        } else {
-            bad = 0
-            stable++
+        val ceiling = target.coerceIn(2000, 32000)
+        val current = rate.coerceIn(2000, ceiling)
+        if (repairs > 0 || lossRate >= 0.04f) {
+            nextRise = nowMs + 1000
+            if (nowMs < nextDrop) return current
+            nextDrop = nowMs + 150
+            return maxOf(2000, current * 65 / 100)
         }
-        if (nowMs < nextAllowed) return rate
-        val next = when {
-            bad >= 3 -> maxOf(target / 3, rate * 85 / 100)
-            stable >= 6 -> minOf(target, rate + target / 10)
-            else -> rate
-        }
-        if (next != rate) {
-            nextAllowed = nowMs + 6000
-            bad = 0
-            stable = 0
-        }
-        return next
+        if (nowMs < nextRise) return current
+        nextRise = nowMs + 400
+        return minOf(ceiling, current + maxOf(500, current / 10))
     }
 }
 
@@ -1014,6 +1081,17 @@ internal class StreamAudioSession {
     private var attemptsLeft = 0
     private var retryAt = 0L
     private var lastAudioSeq: Int? = null
+    @Volatile var allowOpus = true
+        private set
+    private var waitingForIma = false
+
+    @Synchronized fun fallbackToIma() {
+        if (!allowOpus) return
+        allowOpus = false
+        waitingForIma = true
+        attemptsLeft = 3
+        retryAt = 0L
+    }
 
     @Synchronized fun setMuted(value: Boolean) {
         if (muted == value) return
@@ -1023,21 +1101,27 @@ internal class StreamAudioSession {
         retryAt = 0L
     }
 
-    @Synchronized fun needsHello(now: Long): Boolean {
-        if (audio != false || attemptsLeft == 0 || now < retryAt) return false
-        attemptsLeft--
-        retryAt = now + 2500
+    @Synchronized fun needsHello(now: Long, reliable: Boolean = false): Boolean {
+        if (muted || (!waitingForIma && audio != false) || attemptsLeft == 0 || now < retryAt) return false
+        attemptsLeft = if (waitingForIma && reliable) 0 else attemptsLeft - 1
+        retryAt = now + if (waitingForIma) 500 else 2500
         return true
     }
 
-    @Synchronized fun negotiated(enabled: Boolean) {
+    @Synchronized fun negotiated(enabled: Boolean, opus: Boolean = false) {
         audio = enabled
-        if (enabled) attemptsLeft = 0
+        // A delayed ACK for the previously requested Opus stream cannot cancel fallback.
+        if (enabled && !opus) waitingForIma = false
+        if (enabled && !waitingForIma) attemptsLeft = 0
         lastAudioSeq = null
     }
 
-    @Synchronized fun acceptSequence(seq: Int): Boolean {
+    @Synchronized fun acceptSequence(seq: Int, ima: Boolean = false): Boolean {
         if (lastAudioSeq?.let { seq - it <= 0 } == true) return false
+        if (ima && waitingForIma) {
+            waitingForIma = false
+            attemptsLeft = 0
+        }
         lastAudioSeq = seq
         return true
     }

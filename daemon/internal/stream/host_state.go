@@ -90,6 +90,15 @@ func (s *UDPServer) snapshotHostStateLocked(now time.Time) HostStreamState {
 		st.Codec = s.options.codec
 		st.FPS = s.activeFPS
 		st.BitrateKbps = s.activeBitrate
+		pipe := s.curtain
+		if s.relayActive {
+			pipe = s.relayPipe
+		}
+		if pipe != nil {
+			if rate := pipe.rate.Load(); rate != 0 {
+				st.BitrateKbps = int(rate)
+			}
+		}
 		st.Width = s.wireWidth
 		st.Height = s.wireHeight
 		st.DisplayIndex = s.wireDisplay

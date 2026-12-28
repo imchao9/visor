@@ -12,10 +12,11 @@ import AudioToolbox
 import AVFoundation
 import ObjectiveC
 
-// stdout records: BE32 payload length, flags (key=1, HEVC=2, stereo IMA=128), payload.
+// stdout records: BE32 payload length, flags (key=1, HEVC=2, stereo IMA=128, stereo Opus=129), payload.
 struct CaptureConfig {
     var hevc = false
     var audio = false
+    var opus = false
     var virtual: String?
     var displayIndex: Int = 1 // 1-based matching macOS display order
     var fps: Int = 60
@@ -33,6 +34,7 @@ func parseArgs() -> CaptureConfig {
             i += 1
             cfg.hevc = args[i] == "hevc"
         case "--audio": cfg.audio = true
+        case "--opus": cfg.opus = true
         case "--virtual-display" where i + 1 < args.count:
             i += 1
             cfg.virtual = args[i]
@@ -41,7 +43,7 @@ func parseArgs() -> CaptureConfig {
         case "-f", "--fps":
             if i + 1 < args.count, let v = Int(args[i + 1]) { cfg.fps = max(1, min(120, v)); i += 1 }
         case "-b", "--bitrate":
-            if i + 1 < args.count, let v = Int(args[i + 1]) { cfg.bitrateKbps = max(300, min(45000, v)); i += 1 }
+            if i + 1 < args.count, let v = Int(args[i + 1]) { cfg.bitrateKbps = max(300, min(32000, v)); i += 1 }
         case "-w", "--width":
             if i + 1 < args.count, let v = Int(args[i + 1]) { cfg.maxWidth = max(640, min(3840, v)); i += 1 }
         default:
@@ -57,6 +59,32 @@ private final class SendablePixelBuffer: @unchecked Sendable {
     init(_ buffer: CVPixelBuffer) { self.buffer = buffer }
 }
 
+// Arm on real input or a burst of complete SCStream frames. An isolated
+// cursor blink, PLI replay or trailing flush cannot sustain an idle IDR loop.
+struct IdleSharpness {
+    private var last: UInt64?
+    private var armed = false
+    private var sent: UInt64?
+    private var lastRepair: UInt64?
+
+    mutating func repaired(at ms: UInt64) { lastRepair = ms }
+
+    mutating func activity(at ms: UInt64, input: Bool) -> Bool {
+        armed = armed || input || (last.map { ms - $0 < 250 } ?? false)
+        last = ms
+        return armed
+    }
+
+    mutating func consume(at ms: UInt64) -> Bool {
+        guard armed, let last, ms - last >= 250 else { return false }
+        armed = false
+        if let lastRepair, ms - lastRepair < 25 { return false }
+        if let sent, ms - sent < 1000 { return false }
+        sent = ms
+        return true
+    }
+}
+
 final class VideoEncoder {
     private let hevc: Bool
     private var session: VTCompressionSession?
@@ -66,6 +94,9 @@ final class VideoEncoder {
     private var lastPTSUs: Int64 = 0
     private var lastEncodeTime: CFAbsoluteTime = 0
     private var lastPixelBuffer: CVPixelBuffer?
+    private var sharpness = IdleSharpness()
+    private var sharpWork: DispatchWorkItem?
+    private let normalQuality: Double
     private var settleWorkItem: DispatchWorkItem?
     private var settleSentForLastFrame = false
     private var forceKeyFrameNext = true
@@ -77,6 +108,7 @@ final class VideoEncoder {
 
     init(width: Int32, height: Int32, fps: Int, bitrateKbps: Int, hevc: Bool) throws {
         self.hevc = hevc
+        self.normalQuality = hevc && bitrateKbps <= 4500 ? 0.94 : 0.92
         self.fps = fps
         // Must exceed one real VSync-aligned frame interval (e.g. 24fps on 60Hz emits every 50ms)
         // so trailing flush P-frames only fire when screen motion truly stops instead of doubling FPS.
@@ -123,7 +155,7 @@ final class VideoEncoder {
             VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
             VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         }
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: lowBitrateSharp ? 0.94 : 0.92))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: normalQuality))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -139,15 +171,14 @@ final class VideoEncoder {
     func updateBitrate(_ kbps: Int) {
         encodeQueue.async { [weak self] in
             guard let sess = self?.session else { return }
-            Self.applyBitrate(min(45000, max(800, kbps)), to: sess)
+            Self.applyBitrate(min(32000, max(800, kbps)), to: sess)
         }
     }
 
     private static func applyBitrate(_ bitrateKbps: Int, to sess: VTCompressionSession) {
         let bps = bitrateKbps * 1000
         let average = VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
-        // Cloud 4K relay uses tighter 1.15x peak limit to stay smoothly below 3.1Mbps server egress without TCP bloat;
-        // LAN 4K60 uses 1.35x to handle dynamic scenes cleanly.
+        // Tighten the peak on constrained links without resetting the encoder.
         let peakRatio = bitrateKbps <= 4500 ? 1.15 : 1.35
         let dataRateLimits: [NSNumber] = [NSNumber(value: Int(Double(bps) * peakRatio / 8.0)), NSNumber(value: 1)]
         let limits = VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
@@ -175,6 +206,13 @@ final class VideoEncoder {
         VTCompressionSessionEncodeFrame(sess, imageBuffer: pixelBuffer, presentationTimeStamp: ts, duration: .invalid, frameProperties: frameProps, sourceFrameRefcon: nil, infoFlagsOut: nil)
     }
 
+    private func finishCachedKeyFrame() {
+        settleWorkItem?.cancel()
+        settleWorkItem = nil
+        forceKeyFrameNext = false
+        settleSentForLastFrame = true
+    }
+
     func requestKeyFrame() {
         encodeQueue.async { [weak self] in
             guard let self = self else { return }
@@ -185,13 +223,31 @@ final class VideoEncoder {
             let delay = max(0, 0.025 - (CFAbsoluteTimeGetCurrent() - self.lastEncodeTime))
             self.encodeQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.forceKeyFrameNext, let pb = self.lastPixelBuffer else { return }
-                self.settleWorkItem?.cancel()
-                self.settleWorkItem = nil
-                self.forceKeyFrameNext = false
-                self.settleSentForLastFrame = true
+                self.finishCachedKeyFrame()
+                self.sharpness.repaired(at: DispatchTime.now().uptimeNanoseconds / 1_000_000)
                 self.encodeLocked(pb, forceKey: true)
             }
         }
+    }
+
+    func inputActivity() {
+        encodeQueue.async { [weak self] in self?.scheduleSharpness(input: true) }
+    }
+
+    private func scheduleSharpness(input: Bool) {
+        guard sharpness.activity(at: DispatchTime.now().uptimeNanoseconds / 1_000_000, input: input) else { return }
+        sharpWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let sess = self.session, let pb = self.lastPixelBuffer,
+                  self.sharpness.consume(at: DispatchTime.now().uptimeNanoseconds / 1_000_000) else { return }
+            self.finishCachedKeyFrame()
+            // Keep the negotiated rate limits, even while recovering from congestion.
+            VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: 1.0))
+            self.encodeLocked(pb, forceKey: true)
+            VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: self.normalQuality))
+        }
+        sharpWork = work
+        encodeQueue.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
     }
 
     func encode(pixelBuffer: CVPixelBuffer, pts: CMTime) {
@@ -204,6 +260,7 @@ final class VideoEncoder {
 
             let pb = boxed.buffer
             self.lastPixelBuffer = pb
+            self.scheduleSharpness(input: false)
             self.settleSentForLastFrame = false
             let needKey = self.forceKeyFrameNext
             self.forceKeyFrameNext = false
@@ -358,6 +415,8 @@ final class VideoEncoder {
 
     func invalidate() {
         encodeQueue.sync {
+            sharpWork?.cancel()
+            sharpWork = nil
             settleWorkItem?.cancel()
             settleWorkItem = nil
             lastPixelBuffer = nil
@@ -602,13 +661,17 @@ private func injectZeroReorderVUI(spsNALU: [UInt8]) -> [UInt8] {
 
 final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDelegate {
     private var audio = StereoIMA()
+    private var opus: StereoOpus?
     let encoder: VideoEncoder
-    init(encoder: VideoEncoder) {
+    init(encoder: VideoEncoder, opus: Bool) {
+        self.opus = opus ? StereoOpus() : nil
         self.encoder = encoder
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         if type == .audio && sampleBuffer.isValid {
+            if let opus, opus.consume(sampleBuffer, emit: { encoder.writeFrame($0, flags: 0x81) }) { return }
+            opus = nil
             audio.consume(sampleBuffer) { encoder.writeFrame($0, flags: 0x80) }
             return
         }
@@ -2206,6 +2269,7 @@ final class PrivacyCurtain {
     }
 }
 
+#if !MEDIA_TESTS
 @main
 struct VisorCaptureMain {
     static func main() async {
@@ -2229,7 +2293,7 @@ struct VisorCaptureMain {
         let args = CommandLine.arguments
         switch args.dropFirst().first {
         case "--help":
-            print("visor-capture [-d display] [-f fps] [-b kbps] [-w width] [--codec hevc|h264] [--audio] [--virtual-display WxH@scale] | --mic-sink")
+            print("visor-capture [-d display] [-f fps] [-b kbps] [-w width] [--codec hevc|h264] [--audio [--opus]] [--virtual-display WxH@scale] | --mic-sink")
             return
         case "--mic-sink", "--mic-probe":
             guard let uid = loopbackUID() else {
@@ -2339,7 +2403,7 @@ struct VisorCaptureMain {
             // Queue depth 6 prevents ScreenCaptureKit IOSurface starvation during simultaneous 4K60 video decode + capture
             scCfg.queueDepth = 6
 
-            let handler = StreamOutputHandler(encoder: encoder)
+            let handler = StreamOutputHandler(encoder: encoder, opus: cfg.opus)
             let stream = SCStream(filter: filter, configuration: scCfg, delegate: handler)
             let queue = DispatchQueue(label: "com.visor.capture.queue", qos: .userInteractive)
             try stream.addStreamOutput(handler, type: .screen, sampleHandlerQueue: queue)
@@ -2354,7 +2418,9 @@ struct VisorCaptureMain {
             DispatchQueue.global(qos: .utility).async {
                 while let line = readLine() {
                     let parts = line.split(whereSeparator: { $0.isWhitespace })
-                    if line == "C 1" {
+                    if line == "I" {
+                        encoder.inputActivity()
+                    } else if line == "C 1" {
                         Task { @MainActor in await curtain.enable() }
                     } else if line == "C 0" {
                         Task { @MainActor in curtain.clear() }
@@ -2392,6 +2458,7 @@ struct VisorCaptureMain {
     }
 }
 
+#endif
 private struct IMAState {
     static let steps = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767]
     static let changes = [-1,-1,-1,-1,2,4,6,8]
@@ -2422,39 +2489,101 @@ private struct IMAState {
     }
 }
 
+// Native AudioToolbox Opus, no external codec or signing dependency.
+final class StereoOpus {
+    private let converter: AVAudioConverter
+    private let input: AVAudioPCMBuffer
+    private let packet: AVAudioCompressedBuffer
+
+    init?() {
+        var desc = AudioStreamBasicDescription(mSampleRate: 48000, mFormatID: kAudioFormatOpus,
+            mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: 240, mBytesPerFrame: 0,
+            mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
+        guard let pcm = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2),
+              let compressed = AVAudioFormat(streamDescription: &desc),
+              let converter = AVAudioConverter(from: pcm, to: compressed),
+              let input = AVAudioPCMBuffer(pcmFormat: pcm, frameCapacity: 240) else { return nil }
+        converter.bitRate = 256000
+        self.converter = converter
+        self.input = input
+        packet = AVAudioCompressedBuffer(format: compressed, packetCapacity: 1,
+                                         maximumPacketSize: converter.maximumOutputPacketSize)
+    }
+
+    func consume(_ sample: CMSampleBuffer, emit: (Data) -> Void) -> Bool {
+        var ok = true
+        withStereoSamples(sample) { l, r, stride in
+            for i in 0..<sample.numSamples {
+                if !append(l[i * stride], r[i * stride + stride - 1], emit: emit) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        return ok
+    }
+
+    func append(_ l: Float, _ r: Float, emit: (Data) -> Void) -> Bool {
+        let i = Int(input.frameLength)
+        input.floatChannelData![0][i] = l.isFinite ? l : 0
+        input.floatChannelData![1][i] = r.isFinite ? r : 0
+        input.frameLength += 1
+        guard input.frameLength == 240 else { return true }
+        defer { input.frameLength = 0 }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: packet, error: &error) { _, state in
+            if supplied { state.pointee = .noDataNow; return nil }
+            supplied = true
+            state.pointee = .haveData
+            return self.input
+        }
+        guard status == .haveData, packet.packetCount == 1, (1...1180).contains(packet.byteLength) else { return false }
+        emit(Data(bytes: packet.data, count: Int(packet.byteLength)))
+        return true
+    }
+}
+
+private func withStereoSamples(_ sample: CMSampleBuffer,
+    _ body: (UnsafePointer<Float>, UnsafePointer<Float>, Int) -> Void) {
+    guard let fmt = sample.formatDescription,
+          let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee,
+          asbd.mFormatID == kAudioFormatLinearPCM, asbd.mSampleRate == 48000,
+          asbd.mChannelsPerFrame == 2, asbd.mBitsPerChannel == 32,
+          asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 else { return }
+    let buffers = AudioBufferList.allocate(maximumBuffers: 2)
+    defer { free(buffers.unsafeMutablePointer) }
+    var block: CMBlockBuffer?
+    guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, bufferListSizeNeededOut: nil,
+        bufferListOut: buffers.unsafeMutablePointer, bufferListSize: AudioBufferList.sizeInBytes(maximumBuffers: 2),
+        blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: &block) == noErr else { return }
+    defer { withExtendedLifetime(block) {} }
+    let stride = buffers.count == 2 ? 1 : 2
+    guard buffers.count > 0, buffers.allSatisfy({ Int($0.mDataByteSize) >= sample.numSamples * stride * 4 }),
+          let l = buffers[0].mData?.assumingMemoryBound(to: Float.self),
+          let r = buffers[buffers.count - 1].mData?.assumingMemoryBound(to: Float.self) else { return }
+    body(l, r, stride)
+}
+
 private struct StereoIMA {
     var left = IMAState(), right = IMAState()
     var packet = Data(capacity: 487)
 
     mutating func consume(_ sample: CMSampleBuffer, emit: (Data) -> Void) {
-        guard let fmt = sample.formatDescription,
-              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee,
-              asbd.mFormatID == kAudioFormatLinearPCM, asbd.mSampleRate == 48000,
-              asbd.mChannelsPerFrame == 2, asbd.mBitsPerChannel == 32,
-              asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 else { return }
-        let buffers = AudioBufferList.allocate(maximumBuffers: 2)
-        defer { free(buffers.unsafeMutablePointer) }
-        var block: CMBlockBuffer?
-        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, bufferListSizeNeededOut: nil,
-            bufferListOut: buffers.unsafeMutablePointer, bufferListSize: AudioBufferList.sizeInBytes(maximumBuffers: 2),
-            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: &block) == noErr else { return }
-        defer { withExtendedLifetime(block) {} }
-        let stride = buffers.count == 2 ? 1 : 2
-        guard buffers.count > 0, buffers.allSatisfy({ Int($0.mDataByteSize) >= sample.numSamples * stride * 4 }),
-              let l = buffers[0].mData?.assumingMemoryBound(to: Float.self),
-              let r = buffers[buffers.count - 1].mData?.assumingMemoryBound(to: Float.self) else { return }
-        func pcm(_ f: Float) -> Int { f.isFinite ? Int(max(-32768, min(32767, f * 32768))) : 0 }
-        for i in 0..<sample.numSamples {
-            let a = pcm(l[i * stride]), b = pcm(r[i * stride + stride - 1])
-            if packet.isEmpty {
-                left.header(a, into: &packet)
-                right.header(b, into: &packet)
-            } else {
-                packet.append(left.encode(a) | (right.encode(b) << 4))
-            }
-            if packet.count == 487 {
-                emit(packet)
-                packet.removeAll(keepingCapacity: true)
+        withStereoSamples(sample) { l, r, stride in
+            func pcm(_ f: Float) -> Int { f.isFinite ? Int(max(-32768, min(32767, f * 32768))) : 0 }
+            for i in 0..<sample.numSamples {
+                let a = pcm(l[i * stride]), b = pcm(r[i * stride + stride - 1])
+                if packet.isEmpty {
+                    left.header(a, into: &packet)
+                    right.header(b, into: &packet)
+                } else {
+                    packet.append(left.encode(a) | (right.encode(b) << 4))
+                }
+                if packet.count == 487 {
+                    emit(packet)
+                    packet.removeAll(keepingCapacity: true)
+                }
             }
         }
     }

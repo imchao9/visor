@@ -1,9 +1,6 @@
 package stream
 
-import (
-	"encoding/binary"
-	"time"
-)
+import "encoding/binary"
 
 const MaxUDPFragSize = 1180
 
@@ -54,9 +51,6 @@ func packetize(au []byte, seq uint32, display int, flags byte, v2, fec bool, emi
 					parity[14+j] ^= b
 				}
 			}
-			if count > 18 && i > 0 && i%12 == 0 {
-				time.Sleep(120 * time.Microsecond)
-			}
 		}
 		if parity != nil {
 			be.PutUint16(parity[8:], uint16(start))
@@ -77,5 +71,38 @@ func audioPacket(seq uint32, payload []byte) []byte {
 	binary.BigEndian.PutUint16(p[8:], 480)
 	p[10], p[11] = 2, 1
 	copy(p[12:], payload)
+	return p
+}
+
+// Version 1 is stereo IMA (10 ms). Version 2 is one 5 ms Opus packet,
+// negotiated explicitly. A legacy capture helper can still emit IMA.
+func (o streamOptions) validAudio(flags byte, au []byte) bool {
+	return o.audio && ((flags == 0x80 && len(au) == 487) ||
+		(o.opus && flags == 0x81 && len(au) > 0 && len(au) <= MaxUDPFragSize))
+}
+
+func captureAudioPacket(flags byte, seq uint32, au []byte, relay bool) []byte {
+	if flags == 0x80 {
+		if !relay {
+			return audioPacket(seq, au)
+		}
+		p := make([]byte, 5+len(au))
+		p[0] = relayTypeAudio
+		binary.BigEndian.PutUint32(p[1:], seq)
+		copy(p[5:], au)
+		return p
+	}
+	// Keep IAUD intact on the new relay type, including the sample count and version.
+	offset := bit(relay)
+	p := make([]byte, offset+12+len(au))
+	if relay {
+		p[0] = relayTypeOpus
+	}
+	h := p[offset:]
+	copy(h, "IAUD")
+	binary.BigEndian.PutUint32(h[4:], seq)
+	binary.BigEndian.PutUint16(h[8:], 240)
+	h[10], h[11] = 2, 2
+	copy(h[12:], au)
 	return p
 }

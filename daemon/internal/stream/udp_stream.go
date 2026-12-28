@@ -90,7 +90,7 @@ func RunH264Capture(
 	})
 }
 
-func runCapture(ctx context.Context, display, fps, bitrateKbps, maxWidth int, opts streamOptions, curtain *curtainPipe, keyFrameCh <-chan struct{}, bitrateCh <-chan int, onDisplay func(bool, int, int, int), onApp func(string, string), onFrame func([]byte, byte) bool) (captureErr error) {
+func runCapture(ctx context.Context, display, fps, bitrateKbps, maxWidth int, opts streamOptions, curtain *capturePipe, keyFrameCh <-chan struct{}, bitrateCh <-chan int, onDisplay func(bool, int, int, int), onApp func(string, string), onFrame func([]byte, byte) bool) (captureErr error) {
 	bin := FindCaptureBinary()
 	if bin == "" {
 		return fmt.Errorf("visor-capture binary not found")
@@ -108,6 +108,13 @@ func runCapture(ctx context.Context, display, fps, bitrateKbps, maxWidth int, op
 		maxWidth = 1280
 	}
 
+	abr := newStreamRate(bitrateKbps, time.Now())
+	if opts.abr {
+		bitrateKbps = abr.current
+		if curtain != nil {
+			curtain.rate.Store(int32(bitrateKbps))
+		}
+	}
 	cmd := exec.CommandContext(ctx, bin,
 		"-d", strconv.Itoa(display),
 		"-f", strconv.Itoa(fps),
@@ -119,6 +126,9 @@ func runCapture(ctx context.Context, display, fps, bitrateKbps, maxWidth int, op
 	}
 	if opts.audio {
 		cmd.Args = append(cmd.Args, "--audio")
+		if opts.opus {
+			cmd.Args = append(cmd.Args, "--opus")
+		}
 	}
 	if opts.vd != "" {
 		cmd.Args = append(cmd.Args, "--virtual-display", opts.vd)
@@ -161,11 +171,41 @@ func runCapture(ctx context.Context, display, fps, bitrateKbps, maxWidth int, op
 
 	// Serialize PLI and bitrate commands on one stdin writer.
 	if keyFrameCh != nil || bitrateCh != nil {
+		var pressure, activity <-chan struct{}
 		var commands <-chan string
 		if curtain != nil {
 			commands = curtain.commands
+			pressure, activity = curtain.pressure, curtain.activity
 		}
 		keyWriter.Go(func() {
+			var tick <-chan time.Time
+			if opts.abr {
+				ticker := time.NewTicker(100 * time.Millisecond)
+				defer ticker.Stop()
+				tick = ticker.C
+			}
+			change := func(target int, slow, pli bool) error {
+				rate := target
+				if opts.abr {
+					rate = abr.step(time.Now(), target, slow, pli)
+					if rate == bitrateKbps {
+						return nil
+					}
+				} else if target == 0 {
+					return nil
+				}
+				_, err := fmt.Fprintf(stdin, "B %d\n", rate)
+				if err == nil && opts.abr {
+					bitrateKbps = rate
+					if curtain != nil {
+						curtain.rate.Store(int32(rate))
+						if curtain.report != nil {
+							curtain.report(fmt.Sprintf("RATE %d", rate))
+						}
+					}
+				}
+				return err
+			}
 			for {
 				select {
 				case <-ctx.Done():
@@ -176,12 +216,27 @@ func runCapture(ctx context.Context, display, fps, bitrateKbps, maxWidth int, op
 					if _, err := fmt.Fprintln(stdin, "C "+command); err != nil {
 						return
 					}
+				case <-activity:
+					if _, err := io.WriteString(stdin, "I\n"); err != nil {
+						return
+					}
+				case <-pressure:
+					if change(0, true, false) != nil {
+						return
+					}
+				case <-tick:
+					if change(0, false, false) != nil {
+						return
+					}
 				case rate := <-bitrateCh:
-					if _, err := fmt.Fprintf(stdin, "B %d\n", rate); err != nil {
+					if change(rate, false, false) != nil {
 						return
 					}
 				case _, ok := <-keyFrameCh:
 					if !ok {
+						return
+					}
+					if change(0, false, true) != nil {
 						return
 					}
 					if _, err := stdin.Write([]byte("K\n")); err != nil {
@@ -284,7 +339,8 @@ type UDPServer struct {
 	activePeer         *net.UDPAddr
 	lastPing           time.Time
 	streamCancel       context.CancelFunc
-	curtain            *curtainPipe
+	curtain            *capturePipe
+	relayPipe          *capturePipe
 	keyFrameCh         chan struct{}
 	bitrateCh          chan int
 	activeDisplay      int
@@ -306,6 +362,7 @@ type UDPServer struct {
 	hostStatePath      string
 	lastHostStateWrite time.Time
 	relayCancel        context.CancelFunc
+	relayGeneration    uint64
 	relayActive        bool
 	mic                *micBridge
 	micPeer            string
@@ -606,6 +663,12 @@ func (s *UDPServer) readLoop(ctx context.Context) {
 			s.mu.Unlock()
 			s.writeSecure([]byte(pong(fields)), peer)
 
+		case "SLOW":
+			s.mu.Lock()
+			if s.activePeer != nil && s.activePeer.AddrPort() == peer.AddrPort() {
+				s.curtain.signal(true)
+			}
+			s.mu.Unlock()
 		case "PLI":
 			s.mu.Lock()
 			ch := s.keyFrameCh
@@ -640,6 +703,9 @@ func (s *UDPServer) readLoop(ctx context.Context) {
 				s.mu.Lock()
 				wireDisp := s.wireDisplay
 				isActivePeer := s.activePeer != nil && s.activePeer.String() == peer.String()
+				if isActivePeer {
+					s.curtain.signal(false)
+				}
 				s.mu.Unlock()
 				if isActivePeer && wireDisp > 0 {
 					act.Display = wireDisp
@@ -705,7 +771,7 @@ func (s *UDPServer) stopStreamLocked() {
 // Only the latest target matters when the encoder is busy. The receiver can
 // drain concurrently, but producers are serialized by s.mu.
 func (s *UDPServer) updateBitrateLocked(rate int) {
-	rate = min(45000, max(1500, rate))
+	rate = min(relayMaxBitrateKbps, max(relayMinBitrateKbps, rate))
 	if s.bitrateCh == nil || rate == s.activeBitrate {
 		return
 	}
@@ -753,11 +819,11 @@ func (s *UDPServer) startOrUpdateStream(parentCtx context.Context, peer *net.UDP
 	s.activePeer = peer
 	s.lastPing = time.Now()
 	s.keyFrameCh = kfCh
-	curtain := &curtainPipe{commands: make(chan string, 4), report: func(line string) {
+	curtain := newCapturePipe(func(line string) {
 		if streamCtx.Err() == nil {
 			s.writeSecure([]byte(line), peer)
 		}
-	}}
+	})
 	s.curtain = curtain
 	rates := make(chan int, 1)
 	s.bitrateCh = rates
@@ -827,21 +893,26 @@ func (s *UDPServer) startOrUpdateStream(parentCtx context.Context, peer *net.UDP
 				case <-streamCtx.Done():
 					return
 				case item := <-txCh:
+					watch := time.AfterFunc(100*time.Millisecond, func() { curtain.signal(true) })
 					burstPkts, pause := udpFramePace(len(item.au), fps)
 					sentPkts := 0
 					isKey := item.flags&0x01 != 0
 					packetize(item.au, item.seq, item.disp, item.flags, opts.v2, opts.fec, func(pkt []byte) {
 						if streamCtx.Err() == nil {
-							s.writeSecure(pkt, peer)
+							if !s.writeSecure(pkt, peer) {
+								curtain.signal(true)
+							}
 							sentPkts++
 							if burstPkts > 0 && sentPkts%burstPkts == 0 && (isKey || len(txCh) == 0) {
 								time.Sleep(pause)
 							}
 						}
 					})
+					watch.Stop()
 				}
 			}
 		}()
+		var video relayVideoQueue
 		retryH264Capture(streamCtx, "udp", nil, func() error {
 			s.mu.Lock()
 			if streamCtx.Err() != nil || s.keyFrameCh != kfCh {
@@ -863,13 +934,13 @@ func (s *UDPServer) startOrUpdateStream(parentCtx context.Context, peer *net.UDP
 				if streamCtx.Err() != nil {
 					return false
 				}
-				if flags == 0x80 {
-					if opts.audio && len(au) == 487 {
+				if flags&0x80 != 0 {
+					if opts.validAudio(flags, au) {
 						s.mu.Lock()
 						s.audioSeq++
 						seq := s.audioSeq
 						s.mu.Unlock()
-						s.writeSecure(audioPacket(seq, au), peer)
+						s.writeSecure(captureAudioPacket(flags, seq, au, false), peer)
 					}
 					return true
 				}
@@ -878,22 +949,9 @@ func (s *UDPServer) startOrUpdateStream(parentCtx context.Context, peer *net.UDP
 				seq := s.frameSeq
 				wireDisplay := s.wireDisplay
 				s.mu.Unlock()
-				// Hand off to non-blocking UDP sender goroutine so stdout reading from visor-capture never stalls!
-				buf := make([]byte, len(au))
-				copy(buf, au)
-				item := txItem{au: buf, seq: seq, disp: wireDisplay, flags: flags}
-				select {
-				case txCh <- item:
-				default:
-					// Queue saturated: drop oldest stale non-key frame to keep glass-to-glass latency ultra-low
-					select {
-					case <-txCh:
-					default:
-					}
-					select {
-					case txCh <- item:
-					default:
-					}
+				item := txItem{au: au, seq: seq, disp: wireDisplay, flags: flags}
+				if enqueueVideo(&video, txCh, kfCh, item, flags&1 != 0, time.Now()) {
+					curtain.signal(true)
 				}
 				return true
 			})
@@ -911,8 +969,8 @@ func udpFramePace(frameBytes int, fps int) (burstPkts int, pause time.Duration) 
 	if fps <= 0 {
 		fps = 60
 	}
-	estPkts := (frameBytes + 1199) / 1200
-	estPkts += estPkts / 5 // account for ~20% FEC overhead
+	estPkts := (frameBytes + MaxUDPFragSize - 1) / MaxUDPFragSize
+	estPkts += (estPkts + 3) / 4 // one parity per group, including the tail
 	if frameBytes > 64000 {
 		burstPkts = 6
 		pause = 200 * time.Microsecond
@@ -925,17 +983,27 @@ func udpFramePace(frameBytes int, fps int) (burstPkts int, pause time.Duration) 
 		pause = maxTotal / time.Duration(sleeps)
 		if pause < 40*time.Microsecond {
 			pause = 40 * time.Microsecond
+			// Fewer wakeups on large IDRs. macOS may oversleep each short pause.
+			maxSleeps := max(1, int(maxTotal/pause))
+			burstPkts = (estPkts + maxSleeps - 1) / maxSleeps
 		}
 	}
 	return burstPkts, pause
 }
 
-type curtainPipe struct {
-	commands chan string
-	report   func(string)
+type capturePipe struct {
+	commands           chan string
+	pressure, activity chan struct{}
+	rate               atomic.Int32
+	report             func(string)
 }
 
-func (c *curtainPipe) send(command string) {
+func newCapturePipe(report func(string)) *capturePipe {
+	return &capturePipe{commands: make(chan string, 4), pressure: make(chan struct{}, 1),
+		activity: make(chan struct{}, 1), report: report}
+}
+
+func (c *capturePipe) send(command string) {
 	if c == nil || (command != "1" && command != "0" && command != "?") {
 		return
 	}
@@ -946,7 +1014,7 @@ func (c *curtainPipe) send(command string) {
 }
 
 type displayReporter struct {
-	curtain   *curtainPipe
+	curtain   *capturePipe
 	pending   string
 	wantsVD   bool
 	report    func(bool, int, int, int)
@@ -965,7 +1033,7 @@ func (r *displayReporter) Write(p []byte) (int, error) {
 		}
 		r.pending = rest
 		trimmed := strings.TrimSpace(line)
-		if r.curtain != nil && (trimmed == "CURTAIN 1" || trimmed == "CURTAIN 0") {
+		if r.curtain != nil && r.curtain.report != nil && (trimmed == "CURTAIN 1" || trimmed == "CURTAIN 0") {
 			r.curtain.report(trimmed)
 			continue
 		}
@@ -995,8 +1063,8 @@ func (r *displayReporter) Write(p []byte) (int, error) {
 }
 
 type streamOptions struct {
-	v2, audio, fec bool
-	codec, vd      string
+	v2, audio, fec, abr, opus bool
+	codec, vd                 string
 }
 
 func parseHello(parts []string) (int, int, int, int, streamOptions) {
@@ -1019,6 +1087,10 @@ func parseHello(parts []string) (int, int, int, int, streamOptions) {
 			if v == "hevc" || v == "h264" {
 				opts.codec = v
 			}
+		case "abr":
+			opts.abr = v == "1"
+		case "opus":
+			opts.opus = v == "1"
 		case "audio":
 			opts.audio = v == "1"
 		case "fec":
@@ -1039,7 +1111,10 @@ func parseHello(parts []string) (int, int, int, int, streamOptions) {
 		}
 		opts.v2 = true
 	}
-	return values[0], min(values[1], 120), min(values[2], 45000), min(values[3], 3840), opts
+	if opts.v2 {
+		values[2] = max(relayMinBitrateKbps, values[2])
+	}
+	return values[0], min(values[1], 120), min(values[2], relayMaxBitrateKbps), min(values[3], 3840), opts
 }
 
 func bit(v bool) int {
@@ -1053,6 +1128,9 @@ func helloAck(d, w, h int, o streamOptions, mic, vd bool) string {
 	ack := fmt.Sprintf("ACK %d %d %d INACK", d, w, h)
 	if o.v2 {
 		ack += fmt.Sprintf(" V2 CODEC=%s AUDIO=%d FEC=%d MIC=%d VD=%d", o.codec, bit(o.audio), bit(o.fec), bit(mic), bit(vd))
+		if o.abr {
+			ack += fmt.Sprintf(" ABR=1 OPUS=%d", bit(o.audio && o.opus))
+		}
 	}
 	return ack
 }

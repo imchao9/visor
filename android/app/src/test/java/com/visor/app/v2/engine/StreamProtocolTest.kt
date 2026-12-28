@@ -5,7 +5,7 @@ import org.junit.Test
 
 class StreamProtocolTest {
     @Test fun negotiation() {
-        assertEquals("HELLO fixture 1 60 22000 3840 codec=hevc audio=1 fec=1 vd=1440x3200@2",
+        assertEquals("HELLO fixture 1 60 22000 3840 codec=hevc audio=1 fec=1 vd=1440x3200@2 abr=1 opus=1",
             StreamProtocol.hello("fixture", 1, 60, 22000, 3840, "hevc", true, true, "1440x3200@2"))
         val ack = StreamProtocol.parseAck("ACK 1 3200 1440 INACK V2 CODEC=hevc AUDIO=1 FEC=1 MIC=1 VD=1")!!
         assertTrue(ack.audio && ack.fec && ack.mic && ack.vd && ack.inAck && ack.v2)
@@ -94,21 +94,24 @@ class StreamProtocolTest {
     @Test fun consecutiveLossCooldownAndRecovery() {
         val c = BitrateController()
         var rate = 22000
-        fun tick(second: Int, repairs: Int = 0, loss: Float = 0f): Int {
-            rate = c.next(rate, 22000, repairs, loss, second * 1000L)
+        fun tick(ms: Long, repairs: Int = 0, loss: Float = 0f): Int {
+            rate = c.next(rate, 22000, repairs, loss, ms)
             return rate
         }
-        assertEquals(22000, tick(1, 3))
-        assertEquals(22000, tick(2, 3))
-        assertEquals(22000, tick(3, 2, 0.039f))
-        assertEquals(22000, tick(4, 3))
-        assertEquals(22000, tick(5, 3))
-        assertEquals(18700, tick(6, loss = 0.04f))
-        for (s in 7..11) assertEquals(18700, tick(s, 3))
-        assertEquals(15895, tick(12, 3))
-        for (s in 13..17) assertEquals(15895, tick(s))
-        assertEquals(18095, tick(18))
-        assertEquals("BITRATE fixture 18095", String(StreamProtocol.bitrate("fixture", rate)))
+        assertFalse(c.badRtt(18))
+        assertFalse(c.badRtt(40))
+        assertTrue(c.badRtt(75))
+        assertTrue(c.badRtt(120))
+        assertEquals(14300, tick(0, 1))
+        assertEquals(14300, tick(149, 1))
+        assertEquals(9295, tick(150, loss = 0.04f))
+        for (ms in 300L..1500L step 150) tick(ms, 1)
+        assertEquals(2000, tick(2499))
+        assertEquals(2500, tick(2500))
+        assertEquals("BITRATE fixture 2500", String(StreamProtocol.bitrate("fixture", rate)))
+        for (ms in 2900L..20000L step 400) tick(ms)
+        assertEquals(22000, rate)
+        assertEquals(32000, c.next(45000, 45000, 0, 0f, 20100))
     }
 
     @Test fun routesAndModes() {
@@ -119,8 +122,8 @@ class StreamProtocolTest {
         assertEquals("1600x3200@2", settings.vd)
         assertEquals("3840x2160@2", settings.copy(landscape = true).vd)
         assertEquals("off", settings.copy(preset = DisplayPreset.MAC_SCREEN).vd)
-        assertEquals(listOf(28000, 42000, 38000), StreamMode.entries.map { settings.copy(mode = it).bitrate("LAN") })
-        assertEquals(listOf(16000, 22000, 20000), StreamMode.entries.map { settings.copy(mode = it).bitrate("TAILSCALE") })
+        assertEquals(listOf(28000, 32000, 30000), StreamMode.entries.map { settings.copy(mode = it).bitrate("LAN") })
+        assertEquals(listOf(24000, 32000, 28000), StreamMode.entries.map { settings.copy(mode = it).bitrate("TAILSCALE") })
         assertEquals(120, settings.copy(mode = StreamMode.GAME, gameFps = 144).fps)
         assertEquals(90, settings.copy(targetFps = 90).fps)
         assertEquals(120, settings.copy(targetFps = 120).fps)

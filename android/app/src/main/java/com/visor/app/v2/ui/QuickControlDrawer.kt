@@ -670,7 +670,7 @@ fun QuickControlDrawer(
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                if (onPip != null) MiniUtilityPill(Icons.Rounded.Smartphone, "小窗监看") {
+                if (onPip != null) MiniUtilityPill(Icons.Rounded.Smartphone, "盯屏小窗") {
                     onDismiss()
                     onPip()
                 }

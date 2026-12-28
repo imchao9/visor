@@ -1,6 +1,10 @@
 package hub
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,5 +93,50 @@ func TestRelaySessionEarlyBufferAndKeyframeEviction(t *testing.T) {
 		}
 	default:
 		t.Fatal("expected audio frame delivered immediately to ctrlCh")
+	}
+}
+
+func TestRelayLargeIDRAndSlowFeedback(t *testing.T) {
+	if relayHostReadLimit < (8<<20)+6 {
+		t.Fatal("missing envelope overhead")
+	}
+	upgraded := make(chan *websocket.Conn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err == nil {
+			upgraded <- conn
+		}
+	}))
+	defer srv.Close()
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	in := <-upgraded
+	defer in.Close()
+	in.SetReadLimit(relayHostReadLimit)
+	data := bytes.Repeat([]byte{0xa5}, (2<<20)+6)
+	data[0], data[5] = relayMsgTypeVideo, 1
+	done := make(chan error, 1)
+	go func() { done <- ws.WriteMessage(websocket.BinaryMessage, data) }()
+	in.SetReadDeadline(time.Now().Add(5 * time.Second))
+	kind, body, err := in.ReadMessage()
+	if err != nil || !bytes.Equal(body, data) {
+		t.Fatal("IDR read", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	host, viewer := newRelayPeer(nil), newRelayPeer(nil)
+	sess := &relaySession{viewer: viewer, host: host}
+	sess.forwardHostToViewer(kind, body)
+	if !bytes.Equal((<-viewer.videoCh).data, data) {
+		t.Fatal("IDR forward")
+	}
+	sess.slow()
+	sess.slow()
+	if len(host.ctrlCh) != 1 || string((<-host.ctrlCh).data) != "SLOW relay" {
+		t.Fatal("slow feedback debounce")
 	}
 }

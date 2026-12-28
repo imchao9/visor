@@ -6,13 +6,13 @@ object StreamProtocol {
     data class Ack(
         val display: Int, val width: Int, val height: Int, val codec: String,
         val audio: Boolean, val fec: Boolean, val mic: Boolean, val vd: Boolean,
-        val inAck: Boolean, val v2: Boolean
+        val inAck: Boolean, val v2: Boolean, val abr: Boolean = false, val opus: Boolean = false
     )
 
     fun hello(token: String, display: Int, fps: Int, bitrateKbps: Int, maxWidth: Int,
-              codec: String, audio: Boolean, fec: Boolean, vd: String) =
+              codec: String, audio: Boolean, fec: Boolean, vd: String, opus: Boolean = true) =
         "HELLO $token $display $fps $bitrateKbps $maxWidth codec=$codec " +
-            "audio=${if (audio) 1 else 0} fec=${if (fec) 1 else 0} vd=$vd"
+            "audio=${if (audio) 1 else 0} fec=${if (fec) 1 else 0} vd=$vd abr=1 opus=${if (audio && opus) 1 else 0}"
 
     fun parseAck(line: String): Ack? {
         val fields = line.trim().split(Regex("\\s+"))
@@ -23,7 +23,7 @@ object StreamProtocol {
         val codec = fields.firstOrNull { it.startsWith("CODEC=") }?.substringAfter('=') ?: "h264"
         if (codec != "hevc" && codec != "h264") return null
         return Ack(display, w, h, codec, "AUDIO=1" in fields, "FEC=1" in fields,
-            "MIC=1" in fields, "VD=1" in fields, "INACK" in fields, "V2" in fields)
+            "MIC=1" in fields, "VD=1" in fields, "INACK" in fields, "V2" in fields, "ABR=1" in fields, "OPUS=1" in fields)
     }
 
     fun bitrate(token: String, kbps: Int) = "BITRATE $token $kbps".toByteArray()
@@ -71,6 +71,7 @@ class FecFrameAssembler(private val onPli: () -> Unit = {}) {
     data class Frame(val id: Int, val bytes: ByteArray, val key: Boolean, val display: Int)
     private data class Group(val start: Int, val size: Int, val xorLength: Int, val bytes: ByteArray)
     private class Slot(val born: Long) {
+        var progress = born
         var count = 0
         var display = 1
         var key = false
@@ -89,7 +90,11 @@ class FecFrameAssembler(private val onPli: () -> Unit = {}) {
         val iterator = slots.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            if (nowMs - entry.value.born >= 65) {
+            val slot = entry.value
+            // Large IDRs may take >65 ms on the wire. Only valid new fragments
+            // extend their deadline. A stalled frame still requests PLI after 65 ms.
+            val since = if (slot.key && slot.count > 256) slot.progress else slot.born
+            if (nowMs - since >= 65 || nowMs - slot.born >= 1000) {
                 if (last == null || entry.key - last!! > 0) last = entry.key
                 iterator.remove()
                 onPli()
@@ -147,6 +152,7 @@ class FecFrameAssembler(private val onPli: () -> Unit = {}) {
             slot.key = flags and 1 != 0
             slot.parts[index] = data
         }
+        slot.progress = nowMs
         if (slot.count == 0) return null
         // Revisit all early parity on the first INST only.
         if (firstData) slot.groups.values.forEach { recover(slot, it) }

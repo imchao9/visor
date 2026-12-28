@@ -21,18 +21,20 @@ const (
 	relayTypeVideo = 0x01
 	relayTypeAudio = 0x02
 	relayTypeMic   = 0x03
+	relayTypeOpus  = 0x04
 
 	// Defaults apply only when the viewer does not specify a target.
-	relayMinBitrateKbps        = 1000
-	relayMaxBitrateKbps        = 18000
-	relayDefaultBitrateAudio   = 6100
-	relayDefaultBitrateNoAudio = 6500
+	relayMinBitrateKbps        = 2000
+	relayMaxBitrateKbps        = 32000
+	relayDefaultBitrateAudio   = 27600
+	relayDefaultBitrateNoAudio = 28000
 	relayMaxFPS                = 60
 )
 
 type relayOutMsg struct {
 	msgType int
 	data    []byte
+	pipe    *capturePipe
 }
 
 func buildRelayHostURL(serverURL, nodeToken, sessionID string) (string, error) {
@@ -76,6 +78,22 @@ func clampRelayBitrate(requested int, audio bool) int {
 	return requested
 }
 
+func (s *UDPServer) finishRelay(generation uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.relayGeneration != generation {
+		return
+	}
+	s.relayCancel = nil
+	if s.relayActive {
+		s.relayActive = false
+		s.relayPipe = nil
+		s.wireVD = false
+		s.frontApp = ""
+		s.publishHostStateLocked(true)
+	}
+}
+
 // StartCloudRelay opens a zero-Base64 binary WebSocket relay tunnel to the center server
 // so 5G/WAN clients can stream crisp 4K HEVC even behind strict corporate NAT/firewalls.
 func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeToken, sessionID string) {
@@ -93,20 +111,13 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 	}
 	relayCtx, cancel := context.WithCancel(parentCtx)
 	s.relayCancel = cancel
+	s.relayGeneration++
+	generation := s.relayGeneration
 	s.mu.Unlock()
 
 	go func() {
-		defer func() {
-			cancel()
-			s.mu.Lock()
-			if s.relayActive {
-				s.relayActive = false
-				s.wireVD = false
-				s.frontApp = ""
-				s.publishHostStateLocked(true)
-			}
-			s.mu.Unlock()
-		}()
+		defer s.finishRelay(generation)
+		defer cancel()
 
 		dialCtx, dialCancel := context.WithTimeout(relayCtx, 10*time.Second)
 		conn, _, err := websocket.DefaultDialer.DialContext(dialCtx, wsURL, nil)
@@ -174,8 +185,11 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 						return
 					}
 				case m := <-videoCh:
+					watch := time.AfterFunc(100*time.Millisecond, func() { m.pipe.signal(true) })
 					_ = conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
-					if err := conn.WriteMessage(m.msgType, m.data); err != nil {
+					err := conn.WriteMessage(m.msgType, m.data)
+					watch.Stop()
+					if err != nil {
 						return
 					}
 				case <-ticker.C:
@@ -189,7 +203,7 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 
 		// Capture lifecycle state for this relay connection.
 		var capMu sync.Mutex
-		var curtain *curtainPipe
+		var curtain *capturePipe
 		var capCancel context.CancelFunc
 		var kfCh chan struct{}
 		var bitrateCh chan int
@@ -237,11 +251,11 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 			bCh := make(chan int, 1)
 
 			capMu.Lock()
-			pipe := &curtainPipe{commands: make(chan string, 4), report: func(line string) {
+			pipe := newCapturePipe(func(line string) {
 				if cCtx.Err() == nil {
 					sendCtrl(websocket.TextMessage, []byte(line))
 				}
-			}}
+			})
 			curtain = pipe
 			capCancel = cCancel
 			kfCh = kCh
@@ -272,11 +286,20 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 					d = 1
 				}
 				capMu.Lock()
+				if cCtx.Err() != nil || curtain != pipe {
+					capMu.Unlock()
+					return
+				}
 				wireDisplay = d
 				capMu.Unlock()
 
 				s.mu.Lock()
+				if cCtx.Err() != nil || s.relayGeneration != generation {
+					s.mu.Unlock()
+					return
+				}
 				s.relayActive = true
+				s.relayPipe = pipe
 				s.activeFPS = fps
 				s.activeBitrate = targetRate
 				s.options = opts
@@ -294,6 +317,10 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 			onApp := func(bundleID, appName string) {
 				if cCtx.Err() == nil {
 					s.mu.Lock()
+					if cCtx.Err() != nil || s.relayGeneration != generation {
+						s.mu.Unlock()
+						return
+					}
 					s.frontApp = appName
 					s.publishHostStateLocked(false)
 					s.mu.Unlock()
@@ -316,14 +343,10 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 						if cCtx.Err() != nil || kfCh != kCh {
 							return false
 						}
-						if flags == 0x80 {
-							if opts.audio && len(au) == 487 {
+						if flags&0x80 != 0 {
+							if opts.validAudio(flags, au) {
 								audioSeq++
-								pkt := make([]byte, 5+len(au))
-								pkt[0] = relayTypeAudio
-								binary.BigEndian.PutUint32(pkt[1:5], audioSeq)
-								copy(pkt[5:], au)
-								sendCtrl(websocket.BinaryMessage, pkt)
+								sendCtrl(websocket.BinaryMessage, captureAudioPacket(flags, audioSeq, au, true))
 							}
 							return true
 						}
@@ -333,7 +356,9 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 						binary.BigEndian.PutUint32(pkt[1:5], seq)
 						pkt[5] = flags
 						copy(pkt[6:], au)
-						video.sendVideo(videoCh, kCh, pkt, flags&0x01 != 0, time.Now())
+						if enqueueVideo(&video, videoCh, kCh, relayOutMsg{msgType: websocket.BinaryMessage, data: pkt, pipe: pipe}, flags&1 != 0, time.Now()) {
+							pipe.signal(true)
+						}
 						return true
 					})
 				})
@@ -403,7 +428,12 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 				curtain.send("?")
 				sendCtrl(websocket.TextMessage, []byte(pong(fields)))
 
+			case "SLOW":
+				curtain.signal(true)
 			case "PLI":
+				if len(fields) >= 2 && fields[1] == "relay" {
+					curtain.signal(true)
+				}
 				capMu.Lock()
 				ch := kfCh
 				capMu.Unlock()
@@ -431,6 +461,10 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 						curFPS := activeFPS
 						capMu.Unlock()
 						s.mu.Lock()
+						if s.relayGeneration != generation {
+							s.mu.Unlock()
+							return
+						}
 						s.activeBitrate = clamped
 						s.activeFPS = curFPS
 						s.options.codec = curCodec
@@ -443,6 +477,7 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 				if len(fields) >= 3 {
 					var act protocol.ComputerUseAction
 					if json.Unmarshal([]byte(fields[2]), &act) == nil {
+						curtain.signal(false)
 						if isDiscreteUDPAction(act.Action) && act.Seq > 0 {
 							sendCtrl(websocket.TextMessage, []byte(fmt.Sprintf("INACK %d", act.Seq)))
 						}
@@ -488,32 +523,35 @@ type relayVideoQueue struct {
 	lastLocalKF  time.Time
 }
 
-func (q *relayVideoQueue) sendVideo(ch chan relayOutMsg, kf chan struct{}, data []byte, key bool, now time.Time) {
-	msg := relayOutMsg{msgType: websocket.BinaryMessage, data: data}
+// Return true on backlog eviction. Dropping a reference blocks all successors until an IDR.
+func enqueueVideo[T any](q *relayVideoQueue, ch chan T, kf chan struct{}, msg T, key bool, now time.Time) bool {
 	if key {
+		evicted := false
 		for {
 			select {
 			case <-ch:
+				evicted = true
 			default:
 				ch <- msg
 				q.dropUntilKey = false
-				return
+				return evicted
 			}
 		}
 	}
 	if !q.dropUntilKey {
 		select {
 		case ch <- msg:
-			return
+			return false
 		default:
 			q.dropUntilKey = true
 		}
 	} else if now.Sub(q.lastLocalKF) < 120*time.Millisecond {
-		return
+		return false
 	}
 	q.lastLocalKF = now
 	select {
 	case kf <- struct{}{}:
 	default:
 	}
+	return true
 }

@@ -27,6 +27,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.visor.app.data.DiagLogger
+import com.visor.app.v2.engine.PipPolicy
 import com.visor.app.v2.engine.ConnectionPhase
 import com.visor.app.v2.engine.VisorV2ViewModel
 import com.visor.app.v2.ui.HybridHaptics
@@ -43,18 +44,13 @@ class MainActivity : ComponentActivity() {
         val ratio = state.desktopWidth.toDouble() / state.desktopHeight.coerceAtLeast(1)
         return PictureInPictureParams.Builder().apply {
             setAspectRatio(Rational((ratio * 1000).toInt().coerceIn(421, 2380), 1000))
-            if (Build.VERSION.SDK_INT >= 31) setAutoEnterEnabled(state.phase == ConnectionPhase.LIVE)
+            if (Build.VERSION.SDK_INT >= 31) setAutoEnterEnabled(PipPolicy.autoEnter)
         }.build()
     }
 
     private fun showPip() {
-        if (supportsPip && vm.state.value.phase == ConnectionPhase.LIVE && !isInPictureInPictureMode)
+        if (PipPolicy.manual(supportsPip, vm.state.value.phase, isInPictureInPictureMode))
             runCatching { enterPictureInPictureMode(pipParams()) }
-    }
-
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        if (Build.VERSION.SDK_INT < 31) showPip()
     }
 
     override fun onPictureInPictureModeChanged(active: Boolean, config: Configuration) {

@@ -11,7 +11,7 @@ import (
 
 func TestHelloAckPingSkydive(t *testing.T) {
 	d, f, b, w, o := parseHello(strings.Fields("HELLO x 2 60 45000 3840 codec=hevc audio=1 fec=1 vd=1440x3200@2"))
-	if d != 2 || f != 60 || b != 45000 || w != 3840 || o.vd != "1440x3200@2" || helloAck(d, 1440, 3200, o, false, true) != "ACK 2 1440 3200 INACK V2 CODEC=hevc AUDIO=1 FEC=1 MIC=0 VD=1" {
+	if d != 2 || f != 60 || b != 32000 || w != 3840 || o.vd != "1440x3200@2" || helloAck(d, 1440, 3200, o, false, true) != "ACK 2 1440 3200 INACK V2 CODEC=hevc AUDIO=1 FEC=1 MIC=0 VD=1" {
 		t.Fatal(o)
 	}
 	_, _, _, _, v1 := parseHello(strings.Fields("HELLO x 1 60 5000 1920"))
@@ -61,7 +61,7 @@ func TestTailscaleDiscoveryOrder(t *testing.T) {
 func TestVirtualDisplayStatus(t *testing.T) {
 	var status []string
 	var disps []int
-	r := displayReporter{report: func(v bool, w, h, d int) {
+	r := displayReporter{curtain: newCapturePipe(nil), report: func(v bool, w, h, d int) {
 		disps = append(disps, d)
 		resolved := 1
 		if v && d >= 1 {
@@ -69,7 +69,8 @@ func TestVirtualDisplayStatus(t *testing.T) {
 		}
 		status = append(status, helloAck(resolved, w, h, streamOptions{v2: true, codec: "hevc"}, false, v))
 	}}
-	for _, s := range []string{"unrelated\nVD_RE", "ADY 1 1440 3200 2\nVD_READY 0 1920", " 1080 1\n"} {
+	// Curtain receipts without a callback must not interrupt display updates.
+	for _, s := range []string{"CURTAIN 1\nunrelated\nVD_RE", "ADY 1 1440 3200 2\nCURTAIN 0\nVD_READY 0 1920", " 1080 1\n"} {
 		_, _ = r.Write([]byte(s))
 	}
 	if len(status) != 2 || !strings.HasPrefix(status[0], "ACK 2 ") || !strings.HasSuffix(status[0], "VD=1") || !strings.HasSuffix(status[1], "VD=0") {
@@ -162,7 +163,7 @@ func TestRelayHostURLAndBitrateClamp(t *testing.T) {
 		req, want int
 		audio     bool
 	}{
-		{0, 6100, true}, {0, 6500, false}, {12000, 12000, true}, {22000, 18000, false}, {400, 1000, true},
+		{0, 27600, true}, {0, 28000, false}, {12000, 12000, true}, {42000, 32000, false}, {400, 2000, true},
 	} {
 		if got := clampRelayBitrate(tc.req, tc.audio); got != tc.want {
 			t.Errorf("rate %d got %d want %d", tc.req, got, tc.want)
@@ -179,7 +180,7 @@ func TestRelayVideoQueueLossAndRecovery(t *testing.T) {
 	kf := make(chan struct{}, 1)
 	start := time.Now()
 	send := func(ms int, key bool) {
-		q.sendVideo(ch, kf, []byte{byte(ms)}, key, start.Add(time.Duration(ms)*time.Millisecond))
+		enqueueVideo(&q, ch, kf, relayOutMsg{data: []byte{byte(ms)}}, key, start.Add(time.Duration(ms)*time.Millisecond))
 	}
 	for i := 0; i < 5; i++ {
 		send(0, false)

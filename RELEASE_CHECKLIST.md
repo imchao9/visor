@@ -12,3 +12,8 @@
 - [ ] DEF-119 Check bottom horizontal and right vertical scrolling, corner axis lock and two-finger slow scrolling without right-click.
 - [ ] DEF-120 Run SelectionGestureTest. Check slow pointer motion, press drift, a second contact at 220 ms followed by a 180 ms pause, and a single mouse_up on tap, interruption or before a selection shortcut.
 - [ ] DEF-121 Run ReferenceChainTest and the relay and screen queue tests. Verify fast dragging and scrolling over UDP and a self-hosted relay under packet loss. Check that playback resumes on a keyframe, audio and input remain responsive, and each mode uses its configured bitrate.
+- [ ] DEF-122/125/128 Run the Go stream and relay tests, FecFrameAssemblerTest and ReferenceChainTest. Check 2–32 Mbps adaptation, 2 MiB keyframes with and without partial input, and recovery after packet loss.
+- [ ] DEF-123/124 Run SurfaceRecoveryTest. Leave a live session, resume it and manually open picture-in-picture. Check for unexpected codec changes.
+- [ ] DEF-126/127/132 Run ImaAdpcmCodecTest and AdaptiveAudioBufferTest. Verify stereo playback with implicit PCM16, legacy IMA fallback and a lost UDP acknowledgment.
+- [ ] DEF-129/133 Test relay reconnection and curtain receipts without a callback. Check the new session stays active.
+- [ ] DEF-130 Run scripts/test-capture-media.sh on macOS. Check stereo Opus and a single sharp frame after 250 ms of inactivity.
