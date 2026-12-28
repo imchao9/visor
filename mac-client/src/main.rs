@@ -5,15 +5,19 @@ use notifier::{BlockedNotificationPayload, NotificationTarget, Notifier};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
+#[cfg(target_os = "macos")]
+use tao::platform::macos::WindowBuilderExtMacOS;
+use tao::window::{Theme, WindowBuilder};
 use wry::{DragDropEvent, WebViewBuilder};
 
 const UI_HTML: &str = include_str!("../ui/index.html");
@@ -24,6 +28,8 @@ enum UserEvent {
     Tray(String),
     EvalJs(String),
     FocusBlockedTarget(NotificationTarget),
+    DragWindow,
+    SetTheme(Option<Theme>),
 }
 
 #[derive(Deserialize)]
@@ -852,9 +858,1292 @@ fn read_tail_log(path: &Path, max_lines: usize) -> String {
     tail[start..].to_owned()
 }
 
+fn parse_theme_mode(mode: &str) -> Option<Theme> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_left_mouse_button_pressed() -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::AnyClass;
+    unsafe {
+        let Some(cls) = AnyClass::get("NSEvent") else {
+            return false;
+        };
+        let buttons: usize = msg_send![cls, pressedMouseButtons];
+        (buttons & 1) != 0
+    }
+}
+
+const MAX_MEDIA_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_TRANSFER_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_IMAGE_DIM: u32 = 12_288;
+const MAX_IMAGE_PIXELS: u64 = 36_000_000;
+const MAX_APPROVED_SEND_ENTRIES: usize = 1024;
+const MAX_SHA256_CACHE_ENTRIES: usize = 512;
+
+#[cfg(target_os = "macos")]
+const MACOS_O_NOFOLLOW: i32 = 0x0000_0100;
+
+struct Sha256 {
+    state: [u32; 8],
+    len_bits: u64,
+    buf: [u8; 64],
+    buf_len: usize,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            len_bits: 0,
+            buf: [0u8; 64],
+            buf_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.len_bits = self.len_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let len_bits = self.len_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&len_bits.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{:08x}", word);
+        }
+        out
+    }
+}
+
+fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<(u64, String), String> {
+    let (mut file, meta) = open_regular_no_follow(path)?;
+    if meta.len() > max_bytes {
+        return Err("文件超出哈希校验大小限制".to_string());
+    }
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("读取文件失败: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > max_bytes {
+            return Err("文件超出哈希校验大小限制".to_string());
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((total, hasher.finalize_hex()))
+}
+
+fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + IHDR chunk (width @ 16..20, height @ 20..24)
+    if bytes.len() >= 24
+        && &bytes[0..8] == b"\x89PNG\r\n\x1a\n"
+        && &bytes[12..16] == b"IHDR"
+    {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((w, h));
+    }
+    // GIF: GIF87a / GIF89a (width @ 6..8, height @ 8..10 LE)
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        return Some((w, h));
+    }
+    // BMP: BM (width @ 18..22, height @ 22..26 LE i32)
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).saturating_abs();
+        if w > 0 && h > 0 {
+            return Some((w as u32, h as u32));
+        }
+        return None;
+    }
+    // WebP: RIFF....WEBP (VP8X / VP8L / VP8 )
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let chunk = &bytes[12..16];
+        if chunk == b"VP8X" && bytes.len() >= 30 {
+            let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+            let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+            return Some((w, h));
+        }
+        if chunk == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2f {
+            let b0 = bytes[21] as u32;
+            let b1 = bytes[22] as u32;
+            let b2 = bytes[23] as u32;
+            let b3 = bytes[24] as u32;
+            let w = 1 + (b0 | ((b1 & 0x3f) << 8));
+            let h = 1 + (((b1 & 0xc0) >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10));
+            return Some((w, h));
+        }
+        if chunk == b"VP8 " && bytes.len() >= 30 && bytes[23..26] == [0x9d, 0x01, 0x2a] {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff) as u32;
+            return Some((w, h));
+        }
+    }
+    // JPEG: SOI (FF D8), walk markers until SOF
+    if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
+        let mut i = 2usize;
+        while i + 1 < bytes.len() {
+            while i < bytes.len() && bytes[i] != 0xff {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i] == 0xff {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xd9 || marker == 0xda {
+                break;
+            }
+            if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+            );
+            if is_sof && seg_len >= 7 {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return Some((w, h));
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
+fn validate_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let (w, h) = parse_image_dimensions(bytes)
+        .ok_or_else(|| "无法解析图片尺寸或格式不受支持".to_string())?;
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(format!("图片分辨率超出安全限制 ({}×{})", w, h));
+    }
+    if (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS {
+        return Err(format!("图片总像素超出安全限制 ({}×{})", w, h));
+    }
+    Ok((w, h))
+}
+
+#[derive(Default)]
+struct ApprovedSendPaths {
+    queue: VecDeque<PathBuf>,
+}
+
+impl ApprovedSendPaths {
+    fn approve_paths(&mut self, paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+        let mut seen = HashSet::new();
+        let mut batch = Vec::with_capacity(paths.len());
+        for p in paths {
+            if verify_regular_non_symlink(p).is_ok() {
+                let key = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                if seen.insert(key.clone()) {
+                    batch.push(key);
+                }
+            }
+        }
+        if self.queue.len().saturating_add(batch.len()) > MAX_APPROVED_SEND_ENTRIES {
+            return Err(format!(
+                "待发送队列文件过多（最多 {} 个），请等待当前批次发送完成后再试",
+                MAX_APPROVED_SEND_ENTRIES
+            ));
+        }
+        for key in &batch {
+            self.queue.push_back(key.clone());
+        }
+        Ok(batch)
+    }
+
+    fn take_approved_paths(&mut self, raw_paths: &[String]) -> Result<Vec<PathBuf>, String> {
+        let mut unique_keys = Vec::with_capacity(raw_paths.len());
+        let mut seen = HashSet::new();
+        for raw in raw_paths {
+            let p = PathBuf::from(raw);
+            let _ = verify_regular_non_symlink(&p)?;
+            let key = fs::canonicalize(&p).unwrap_or(p);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if !self.queue.iter().any(|queued| queued == &key) {
+                return Err("仅允许发送通过拖拽或系统文件选择器选中的文件".to_string());
+            }
+            unique_keys.push(key);
+        }
+        for key in &unique_keys {
+            if let Some(pos) = self.queue.iter().position(|queued| queued == key) {
+                self.queue.remove(pos);
+            }
+        }
+        Ok(unique_keys)
+    }
+}
+
+fn approved_send_paths() -> &'static Mutex<ApprovedSendPaths> {
+    static APPROVED: OnceLock<Mutex<ApprovedSendPaths>> = OnceLock::new();
+    APPROVED.get_or_init(|| Mutex::new(ApprovedSendPaths::default()))
+}
+
+fn is_valid_safe_id(id: &str) -> bool {
+    let clean = id.trim();
+    !clean.is_empty()
+        && clean.len() <= 128
+        && clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn safe_transfer_filename(raw: &str) -> Option<String> {
+    let normalized = raw.replace('\\', "/");
+    let base = Path::new(&normalized).file_name()?.to_str()?;
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\' && *c != '\0')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn image_mime_from_hint(mime_hint: &str, filename_hint: &str) -> &'static str {
+    match mime_hint.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        "image/bmp" => "image/bmp",
+        "image/png" => "image/png",
+        _ => image_mime_for_path(Path::new(filename_hint)).unwrap_or("image/png"),
+    }
+}
+
+fn is_blocked_open_path(path: &Path) -> bool {
+    const BLOCKED_BUNDLE_SUFFIXES: &[&str] = &[
+        ".app",
+        ".workflow",
+        ".action",
+        ".bundle",
+        ".kext",
+        ".plugin",
+        ".prefpane",
+        ".qlgenerator",
+        ".saver",
+        ".xpc",
+        ".pkg",
+        ".mpkg",
+    ];
+    for comp in path.components() {
+        if let Component::Normal(os_str) = comp {
+            let lower = os_str.to_string_lossy().to_ascii_lowercase();
+            if BLOCKED_BUNDLE_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+                return true;
+            }
+        }
+    }
+    const BLOCKED_EXTS: &[&str] = &[
+        "app",
+        "command",
+        "sh",
+        "zsh",
+        "bash",
+        "csh",
+        "ksh",
+        "fish",
+        "terminal",
+        "pkg",
+        "mpkg",
+        "dmg",
+        "workflow",
+        "action",
+        "bin",
+        "run",
+        "tool",
+        "out",
+        "exe",
+        "bat",
+        "cmd",
+        "msi",
+        "scr",
+        "vbs",
+        "vbe",
+        "js",
+        "jse",
+        "jar",
+        "scpt",
+        "scptd",
+        "applescript",
+        "osascript",
+        "platypus",
+        "prefpane",
+        "qlgenerator",
+        "inetloc",
+        "webloc",
+        "fileloc",
+        "mobileconfig",
+        "dylib",
+        "so",
+        "bundle",
+        "kext",
+        "plugin",
+        "saver",
+        "xpc",
+        "plist",
+        "py",
+        "rb",
+        "pl",
+    ];
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => {
+            let lower = ext.to_ascii_lowercase();
+            BLOCKED_EXTS.contains(&lower.as_str())
+        }
+        None => {
+            // Extensionless files with Unix execute permission are treated as executable binaries/scripts.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    if meta.permissions().mode() & 0o111 != 0 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+fn verify_regular_non_symlink(path: &Path) -> Result<fs::Metadata, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "本地文件不存在或已被移动".to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("拒绝访问符号链接文件".to_string());
+    }
+    if !meta.is_file() {
+        return Err("目标不是常规文件".to_string());
+    }
+    Ok(meta)
+}
+
+fn open_regular_no_follow(path: &Path) -> Result<(fs::File, fs::Metadata), String> {
+    let _ = verify_regular_non_symlink(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(MACOS_O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("无法安全打开文件: {}", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("无法读取文件句柄信息: {}", e))?;
+    if !meta.is_file() {
+        return Err("目标不是常规文件".to_string());
+    }
+    Ok((file, meta))
+}
+
+fn read_local_image_data_url_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let mime = image_mime_for_path(path).ok_or_else(|| "不支持的本地图片格式".to_string())?;
+    let (file, meta) = open_regular_no_follow(path)?;
+    if meta.len() == 0 || meta.len() > max_bytes {
+        return Err("图片超出预览大小限制".to_string());
+    }
+    let mut bytes = Vec::with_capacity((meta.len().min(max_bytes)) as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取图片失败: {}", e))?;
+    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+        return Err("图片超出预览大小限制".to_string());
+    }
+    let _ = validate_image_dimensions(&bytes)?;
+    Ok(format!("data:{};base64,{}", mime, base64_encode(&bytes)))
+}
+
+fn fetch_remote_bytes_bounded(url: &str, bearer: Option<&str>, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-sS",
+        "-f",
+        "--max-time",
+        "12",
+        "--max-filesize",
+        &max_bytes.to_string(),
+    ]);
+    if let Some(tok) = bearer {
+        cmd.args(["-H", &format!("Authorization: Bearer {}", tok)]);
+    }
+    cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("拉取远端资源失败: {}", e))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "拉取通道异常".to_string())?;
+    let mut buf = Vec::new();
+    let read_res = stdout.take(max_bytes + 1).read_to_end(&mut buf);
+    if buf.len() as u64 > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("远端资源超出大小限制".to_string());
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("等待远端下载失败: {}", e))?;
+    read_res.map_err(|e| format!("读取远端数据失败: {}", e))?;
+    if !status.success() {
+        return Err("远端资源暂不可用或超出大小限制".to_string());
+    }
+    if buf.is_empty() || buf.len() as u64 > max_bytes {
+        return Err("远端资源大小异常".to_string());
+    }
+    Ok(buf)
+}
+
+fn fetch_clipboard_image_data_url(cfg_path: &Path, id: &str, mime_hint: &str) -> Result<String, String> {
+    if !is_valid_safe_id(id) {
+        return Err("无效的剪贴板图片 ID".to_string());
+    }
+    let Some((server, token, _, _)) = read_node_credentials(cfg_path) else {
+        return Err("本机尚未注册节点".to_string());
+    };
+    let url = format!("{}/api/v1/node/clipboard/{}/image", server, id.trim());
+    let bytes = fetch_remote_bytes_bounded(&url, Some(&token), MAX_MEDIA_PREVIEW_BYTES)?;
+    let _ = validate_image_dimensions(&bytes)?;
+    let mime = image_mime_from_hint(mime_hint, "");
+    Ok(format!("data:{};base64,{}", mime, base64_encode(&bytes)))
+}
+
+#[derive(Debug, Clone)]
+struct TransferMeta {
+    filename: String,
+    mime_type: String,
+    size_bytes: u64,
+    sha256: String,
+    cloud_ready: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Sha256CacheKey {
+    id: FileIdentity,
+    size: u64,
+}
+
+#[derive(Default)]
+struct Sha256IdentityCache {
+    map: HashMap<Sha256CacheKey, String>,
+    order: VecDeque<Sha256CacheKey>,
+    #[cfg(test)]
+    computations: usize,
+}
+
+impl Sha256IdentityCache {
+    fn get(&self, key: &Sha256CacheKey) -> Option<String> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: Sha256CacheKey, digest: String) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key, digest);
+            return;
+        }
+        while self.order.len() >= MAX_SHA256_CACHE_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, digest);
+    }
+}
+
+fn scan_sha256_cache() -> &'static Mutex<Sha256IdentityCache> {
+    static CACHE: OnceLock<Mutex<Sha256IdentityCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Sha256IdentityCache::default()))
+}
+
+fn sha256_file_cached_for_scan(
+    cache_lock: &Mutex<Sha256IdentityCache>,
+    path: &Path,
+    fs_meta: &fs::Metadata,
+    use_cache: bool,
+) -> Result<(u64, String), String> {
+    let key = Sha256CacheKey {
+        id: read_file_identity(fs_meta),
+        size: fs_meta.len(),
+    };
+    if use_cache && key.id.ino != 0 {
+        if let Some(hit) = cache_lock.lock().unwrap().get(&key) {
+            return Ok((key.size, hit));
+        }
+    }
+    let res = sha256_file_bounded(path, MAX_TRANSFER_DOWNLOAD_BYTES);
+    match res {
+        Ok((sz, digest)) => {
+            if key.id.ino != 0 {
+                let mut guard = cache_lock.lock().unwrap();
+                #[cfg(test)]
+                {
+                    guard.computations += 1;
+                }
+                if sz == key.size {
+                    guard.insert(key, digest.clone());
+                } else {
+                    guard.map.remove(&key);
+                }
+            }
+            Ok((sz, digest))
+        }
+        Err(e) => {
+            if key.id.ino != 0 {
+                cache_lock.lock().unwrap().map.remove(&key);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn read_file_identity(meta: &fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        FileIdentity::default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedTransferEntry {
+    path: String,
+    size_bytes: u64,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    dev: u64,
+    #[serde(default)]
+    ino: u64,
+    #[serde(default)]
+    mtime_sec: i64,
+    #[serde(default)]
+    mtime_nsec: i64,
+}
+
+impl PersistedTransferEntry {
+    fn from_verified(path: &Path, size_bytes: u64, sha256: String) -> Self {
+        let id = verify_regular_non_symlink(path)
+            .map(|m| read_file_identity(&m))
+            .unwrap_or_default();
+        Self {
+            path: path.to_string_lossy().to_string(),
+            size_bytes,
+            sha256,
+            dev: id.dev,
+            ino: id.ino,
+            mtime_sec: id.mtime_sec,
+            mtime_nsec: id.mtime_nsec,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TransferRegistry {
+    index_path: Option<PathBuf>,
+    known_items: HashMap<String, TransferMeta>,
+    trusted_entries: HashMap<String, PersistedTransferEntry>,
+}
+
+impl TransferRegistry {
+    fn load(index_path: PathBuf) -> Self {
+        let trusted_entries = fs::read_to_string(&index_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<HashMap<String, PersistedTransferEntry>>(&s).ok())
+            .unwrap_or_default();
+        Self {
+            index_path: Some(index_path),
+            known_items: HashMap::new(),
+            trusted_entries,
+        }
+    }
+
+    fn persist_index(&self) {
+        let Some(ref path) = self.index_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.trusted_entries) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    fn resolve_in_downloads_dir_by_sha256(
+        downloads_dir: &Path,
+        filename: &str,
+        expected_size: u64,
+        expected_sha256: &str,
+        use_cache: bool,
+    ) -> Option<(PathBuf, u64, String)> {
+        if expected_sha256.trim().is_empty() {
+            return None;
+        }
+        let safe_name = safe_transfer_filename(filename)?;
+        let (stem, ext) = match Path::new(&safe_name).extension().and_then(|s| s.to_str()) {
+            Some(e) => {
+                let s = Path::new(&safe_name)
+                    .file_stem()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("file");
+                (s.to_string(), format!(".{}", e))
+            }
+            None => (safe_name.clone(), String::new()),
+        };
+
+        for idx in 0..=32u32 {
+            let candidate_name = if idx == 0 {
+                safe_name.clone()
+            } else {
+                format!("{} ({}){}", stem, idx, ext)
+            };
+            let candidate = downloads_dir.join(&candidate_name);
+            let Ok(meta) = verify_regular_non_symlink(&candidate) else {
+                continue;
+            };
+            if meta.len() != expected_size {
+                continue;
+            }
+            if let Ok((sz, digest)) =
+                sha256_file_cached_for_scan(scan_sha256_cache(), &candidate, &meta, use_cache)
+            {
+                if sz == expected_size && digest.eq_ignore_ascii_case(expected_sha256.trim()) {
+                    return Some((candidate, sz, digest));
+                }
+            }
+        }
+        None
+    }
+
+    fn verify_entry_metadata_light(
+        entry: &PersistedTransferEntry,
+        expected_meta: Option<&TransferMeta>,
+    ) -> Option<PathBuf> {
+        let p = PathBuf::from(&entry.path);
+        let fs_meta = verify_regular_non_symlink(&p).ok()?;
+        let size_ok = fs_meta.len() == entry.size_bytes
+            && expected_meta
+                .map(|m| fs_meta.len() == m.size_bytes)
+                .unwrap_or(true);
+        if !size_ok {
+            return None;
+        }
+        let cur_id = read_file_identity(&fs_meta);
+        let identity_unchanged = entry.ino != 0
+            && cur_id.dev == entry.dev
+            && cur_id.ino == entry.ino
+            && cur_id.mtime_sec == entry.mtime_sec
+            && cur_id.mtime_nsec == entry.mtime_nsec;
+        if !identity_unchanged {
+            return None;
+        }
+        if let Some(exp_h) = expected_meta
+            .map(|m| m.sha256.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if entry.sha256.is_empty() || !entry.sha256.eq_ignore_ascii_case(exp_h) {
+                return None;
+            }
+        }
+        Some(p)
+    }
+
+    fn verify_entry_strong_unlocked(
+        entry: &PersistedTransferEntry,
+        expected_meta: Option<&TransferMeta>,
+    ) -> Option<PathBuf> {
+        let p = PathBuf::from(&entry.path);
+        let fs_meta = verify_regular_non_symlink(&p).ok()?;
+        let size_ok = fs_meta.len() == entry.size_bytes
+            && expected_meta
+                .map(|m| fs_meta.len() == m.size_bytes)
+                .unwrap_or(true);
+        if !size_ok {
+            return None;
+        }
+        let cur_id = read_file_identity(&fs_meta);
+        let identity_unchanged = entry.ino != 0
+            && cur_id.dev == entry.dev
+            && cur_id.ino == entry.ino
+            && cur_id.mtime_sec == entry.mtime_sec
+            && cur_id.mtime_nsec == entry.mtime_nsec;
+        let expected_hash = expected_meta
+            .map(|m| m.sha256.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let h = entry.sha256.trim();
+                (!h.is_empty()).then_some(h)
+            });
+        let valid = match expected_hash {
+            Some(exp_h) => sha256_file_bounded(&p, MAX_TRANSFER_DOWNLOAD_BYTES)
+                .map(|(sz, h)| sz == fs_meta.len() && h.eq_ignore_ascii_case(exp_h))
+                .unwrap_or(false),
+            None => identity_unchanged,
+        };
+        valid.then_some(p)
+    }
+
+    fn resolve_verified_path_unlocked(
+        reg_lock: &Mutex<Self>,
+        transfer_id: &str,
+        downloads_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        if !is_valid_safe_id(transfer_id) {
+            return Err("无效的传输 ID".to_string());
+        }
+        let tid = transfer_id.trim();
+        let (entry_opt, expected_meta) = {
+            let guard = reg_lock.lock().unwrap();
+            (
+                guard.trusted_entries.get(tid).cloned(),
+                guard.known_items.get(tid).cloned(),
+            )
+        };
+        if let Some(entry) = entry_opt {
+            if let Some(p) = Self::verify_entry_strong_unlocked(&entry, expected_meta.as_ref()) {
+                return Ok(p);
+            }
+            let mut guard = reg_lock.lock().unwrap();
+            if guard.trusted_entries.remove(tid).is_some() {
+                guard.persist_index();
+            }
+        }
+        if let Some(meta) = expected_meta {
+            if let Some((found, sz, digest)) = Self::resolve_in_downloads_dir_by_sha256(
+                downloads_dir,
+                &meta.filename,
+                meta.size_bytes,
+                &meta.sha256,
+                false,
+            ) {
+                let verified = PersistedTransferEntry::from_verified(&found, sz, digest);
+                let mut guard = reg_lock.lock().unwrap();
+                guard.trusted_entries.insert(tid.to_string(), verified);
+                guard.persist_index();
+                return Ok(found);
+            }
+        }
+        Err("文件尚未下载到本地或已被移动".to_string())
+    }
+
+    fn enrich_list_unlocked(
+        reg_lock: &Mutex<Self>,
+        downloads_dir: &Path,
+        items: &mut [serde_json::Value],
+    ) {
+        let mut snapshots: Vec<(usize, String, TransferMeta, Option<PersistedTransferEntry>)> =
+            Vec::with_capacity(items.len());
+        {
+            let mut guard = reg_lock.lock().unwrap();
+            for (idx, item) in items.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                if !is_valid_safe_id(&id) {
+                    continue;
+                }
+                let meta = TransferMeta {
+                    filename: obj.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    mime_type: obj.get("mime_type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    size_bytes: obj.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                    sha256: obj.get("sha256").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+                    cloud_ready: obj.get("cloud_ready").and_then(|v| v.as_bool()).unwrap_or(false),
+                };
+                guard.known_items.insert(id.clone(), meta.clone());
+                let entry_opt = guard.trusted_entries.get(&id).cloned();
+                snapshots.push((idx, id, meta, entry_opt));
+            }
+        }
+
+        // Perform all filesystem metadata checks completely outside the registry Mutex.
+        let mut newly_discovered: Vec<(String, PersistedTransferEntry)> = Vec::new();
+        let mut stale_ids: Vec<String> = Vec::new();
+        for (idx, id, meta, entry_opt) in snapshots {
+            let mut resolved = None;
+            if let Some(ref entry) = entry_opt {
+                if let Some(p) = Self::verify_entry_metadata_light(entry, Some(&meta)) {
+                    resolved = Some(p);
+                } else {
+                    stale_ids.push(id.clone());
+                }
+            }
+            if resolved.is_none() && !meta.sha256.is_empty() {
+                if let Some((found, sz, digest)) = Self::resolve_in_downloads_dir_by_sha256(
+                    downloads_dir,
+                    &meta.filename,
+                    meta.size_bytes,
+                    &meta.sha256,
+                    true,
+                ) {
+                    newly_discovered.push((
+                        id.clone(),
+                        PersistedTransferEntry::from_verified(&found, sz, digest),
+                    ));
+                    resolved = Some(found);
+                }
+            }
+            if let Some(obj) = items[idx].as_object_mut() {
+                let local_ready = resolved.is_some();
+                let can_open = resolved.as_ref().is_some_and(|p| !is_blocked_open_path(p));
+                obj.insert("local_ready".to_string(), serde_json::Value::Bool(local_ready));
+                obj.insert("can_open".to_string(), serde_json::Value::Bool(can_open));
+            }
+        }
+
+        if !stale_ids.is_empty() || !newly_discovered.is_empty() {
+            let mut guard = reg_lock.lock().unwrap();
+            let mut changed = false;
+            for tid in stale_ids {
+                if guard.trusted_entries.remove(&tid).is_some() {
+                    changed = true;
+                }
+            }
+            for (tid, entry) in newly_discovered {
+                guard.trusted_entries.insert(tid, entry);
+                changed = true;
+            }
+            if changed {
+                guard.persist_index();
+            }
+        }
+    }
+
+    fn register_single_sent_unlocked(
+        reg_lock: &Mutex<Self>,
+        source_path: &Path,
+        item: &mut serde_json::Value,
+    ) {
+        let Some(obj) = item.as_object_mut() else {
+            return;
+        };
+        let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if !is_valid_safe_id(&id) {
+            return;
+        }
+        let filename = obj.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mime_type = obj.get("mime_type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let size_bytes = obj.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        let item_sha = obj.get("sha256").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let cloud_ready = obj.get("cloud_ready").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        let Ok((actual_size, computed_sha)) = sha256_file_bounded(source_path, MAX_TRANSFER_DOWNLOAD_BYTES) else {
+            return;
+        };
+        if size_bytes != actual_size {
+            return;
+        }
+        let final_sha = if item_sha.is_empty() {
+            computed_sha
+        } else if item_sha.eq_ignore_ascii_case(&computed_sha) {
+            item_sha
+        } else {
+            return;
+        };
+        let persisted = PersistedTransferEntry::from_verified(source_path, actual_size, final_sha.clone());
+        let can_open = !is_blocked_open_path(source_path);
+        {
+            let mut guard = reg_lock.lock().unwrap();
+            guard.known_items.insert(
+                id.clone(),
+                TransferMeta {
+                    filename,
+                    mime_type,
+                    size_bytes: actual_size,
+                    sha256: final_sha,
+                    cloud_ready,
+                },
+            );
+            guard.trusted_entries.insert(id, persisted);
+            guard.persist_index();
+        }
+        obj.insert("local_ready".to_string(), serde_json::Value::Bool(true));
+        obj.insert("can_open".to_string(), serde_json::Value::Bool(can_open));
+    }
+
+    fn register_downloaded(&mut self, id: &str, path: PathBuf, size_bytes: u64, sha256: String) {
+        if is_valid_safe_id(id) {
+            self.trusted_entries.insert(
+                id.trim().to_string(),
+                PersistedTransferEntry::from_verified(&path, size_bytes, sha256),
+            );
+            self.persist_index();
+        }
+    }
+
+    fn get_meta(&self, id: &str) -> Option<TransferMeta> {
+        self.known_items.get(id.trim()).cloned()
+    }
+
+    fn remove(&mut self, id: &str) {
+        let tid = id.trim();
+        self.known_items.remove(tid);
+        if self.trusted_entries.remove(tid).is_some() {
+            self.persist_index();
+        }
+    }
+}
+
+fn transfer_registry() -> &'static Mutex<TransferRegistry> {
+    static REG: OnceLock<Mutex<TransferRegistry>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(TransferRegistry::load(visor_dir().join("mac_transfer_index.json"))))
+}
+
+fn downloads_dir_path() -> PathBuf {
+    home_dir().join("Downloads/Visor")
+}
+
+fn fetch_authoritative_transfer_list(
+    host_state_path: &Path,
+    cfg_path: &Path,
+) -> Result<serde_json::Value, String> {
+    if let Ok((status, data)) = curl_local_daemon_api(host_state_path, "GET", "/local/transfers?limit=50", None) {
+        if (200..300).contains(&status) {
+            return Ok(data);
+        }
+    }
+    let Some((server, token, _, _)) = read_node_credentials(cfg_path) else {
+        return Err("本机尚未注册节点".to_string());
+    };
+    let url = format!("{}/api/v1/node/transfers?limit=50", server);
+    match curl_json_api("GET", &url, Some(&token), None) {
+        Ok((status, data)) if (200..300).contains(&status) => Ok(data),
+        Ok((status, data)) => Err(format!(
+            "{} (HTTP {})",
+            data.get("error").and_then(|v| v.as_str()).unwrap_or("读取传输列表失败"),
+            status
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+fn download_transfer_to_dir(
+    server: &str,
+    token: &str,
+    transfer_id: &str,
+    filename_hint: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    downloads_dir: &Path,
+) -> Result<(PathBuf, u64, String), String> {
+    if !is_valid_safe_id(transfer_id) {
+        return Err("无效的传输 ID".to_string());
+    }
+    if expected_size > MAX_TRANSFER_DOWNLOAD_BYTES {
+        return Err("文件超出 200MB 下载限制".to_string());
+    }
+    fs::create_dir_all(downloads_dir).map_err(|e| format!("创建接收目录失败: {}", e))?;
+    let safe_name = safe_transfer_filename(filename_hint)
+        .unwrap_or_else(|| format!("visor_{}.bin", transfer_id.trim()));
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = downloads_dir.join(format!(".visor-dl-{}-{}.part", std::process::id(), stamp));
+
+    let url = format!(
+        "{}/api/v1/node/transfers/{}/download",
+        server.trim_end_matches('/'),
+        transfer_id.trim()
+    );
+    let mut child = Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "-f",
+            "--max-time",
+            "120",
+            "--max-filesize",
+            &MAX_TRANSFER_DOWNLOAD_BYTES.to_string(),
+            "-H",
+            &format!("Authorization: Bearer {}", token),
+            &url,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动下载失败: {}", e))?;
+
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("创建临时文件失败: {}", e)
+        })?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&tmp_path);
+            "下载管道异常".to_string()
+        })?;
+
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+    let mut chunk = [0u8; 65536];
+    let mut overflow = false;
+    let mut io_err: Option<String> = None;
+    {
+        use std::io::Write;
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    written = written.saturating_add(n as u64);
+                    if written > MAX_TRANSFER_DOWNLOAD_BYTES {
+                        overflow = true;
+                        break;
+                    }
+                    hasher.update(&chunk[..n]);
+                    if let Err(e) = tmp_file.write_all(&chunk[..n]) {
+                        io_err = Some(format!("写入本地文件失败: {}", e));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    io_err = Some(format!("读取下载流失败: {}", e));
+                    break;
+                }
+            }
+        }
+    }
+    drop(tmp_file);
+
+    if overflow {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(&tmp_path);
+        return Err("文件超出 200MB 下载限制".to_string());
+    }
+    if let Some(err) = io_err {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("下载进程异常: {}", e)
+        })?;
+    if !status.success() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("下载未完成或远端不可用".to_string());
+    }
+    if written != expected_size {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("文件大小校验不一致（期望 {} 字节，实际 {} 字节）", expected_size, written));
+    }
+    let actual_sha256 = hasher.finalize_hex();
+    if !expected_sha256.trim().is_empty() && !actual_sha256.eq_ignore_ascii_case(expected_sha256.trim()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("文件 SHA-256 校验失败，已取消保存".to_string());
+    }
+
+    let (stem, ext) = match Path::new(&safe_name).extension().and_then(|s| s.to_str()) {
+        Some(e) => {
+            let s = Path::new(&safe_name)
+                .file_stem()
+                .and_then(|x| x.to_str())
+                .unwrap_or("file");
+            (s.to_string(), format!(".{}", e))
+        }
+        None => (safe_name.clone(), String::new()),
+    };
+
+    for idx in 0..1000u32 {
+        let candidate_name = if idx == 0 {
+            safe_name.clone()
+        } else {
+            format!("{} ({}){}", stem, idx, ext)
+        };
+        let candidate = downloads_dir.join(&candidate_name);
+        match fs::hard_link(&tmp_path, &candidate) {
+            Ok(_) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Ok((candidate, written, actual_sha256));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("保存文件失败: {}", e));
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_path);
+    Err("接收目录同名文件过多".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
 
     #[test]
     fn read_tail_log_seeks_to_bounded_suffix_and_returns_last_lines() {
@@ -889,6 +2178,423 @@ mod tests {
         let ep = read_host_transfer_endpoint(&path);
         fs::remove_file(&path).unwrap();
         assert_eq!(ep, Some((18914, "tok_abc123".to_string())));
+    }
+
+    #[test]
+    fn parse_theme_mode_maps_light_dark_and_system() {
+        assert_eq!(parse_theme_mode("light"), Some(Theme::Light));
+        assert_eq!(parse_theme_mode("DARK"), Some(Theme::Dark));
+        assert_eq!(parse_theme_mode("system"), None);
+        assert_eq!(parse_theme_mode(""), None);
+    }
+
+    #[test]
+    fn is_blocked_open_path_blocks_executables_and_app_bundles() {
+        assert!(is_blocked_open_path(Path::new("/Applications/Calculator.app")));
+        assert!(is_blocked_open_path(Path::new("/tmp/Evil.app/Contents/MacOS/run")));
+        assert!(is_blocked_open_path(Path::new("/tmp/run.command")));
+        assert!(is_blocked_open_path(Path::new("/tmp/install.sh")));
+        assert!(is_blocked_open_path(Path::new("/tmp/archive.pkg")));
+        assert!(is_blocked_open_path(Path::new("/tmp/disk.dmg")));
+        assert!(is_blocked_open_path(Path::new("/tmp/test.workflow")));
+        assert!(is_blocked_open_path(Path::new("/tmp/payload.bin")));
+        assert!(!is_blocked_open_path(Path::new("/tmp/photo.png")));
+        assert!(!is_blocked_open_path(Path::new("/tmp/report.pdf")));
+        assert!(!is_blocked_open_path(Path::new("/tmp/notes.txt")));
+    }
+
+    #[test]
+    fn safe_transfer_filename_strips_traversal_and_control_chars() {
+        assert_eq!(safe_transfer_filename("../../etc/passwd").as_deref(), Some("passwd"));
+        assert_eq!(safe_transfer_filename("folder\\photo.png").as_deref(), Some("photo.png"));
+        assert_eq!(safe_transfer_filename(".."), None);
+        assert_eq!(safe_transfer_filename("   "), None);
+    }
+
+    fn make_png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut v = Vec::with_capacity(24);
+        v.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        v.extend_from_slice(&13u32.to_be_bytes());
+        v.extend_from_slice(b"IHDR");
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&h.to_be_bytes());
+        v
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        let h_empty = Sha256::new().finalize_hex();
+        assert_eq!(h_empty, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        let mut h = Sha256::new();
+        h.update(b"abc");
+        assert_eq!(h.finalize_hex(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn validate_image_dimensions_blocks_pixel_bombs_and_allows_normal_images() {
+        // Normal PNG (1920x1080)
+        assert_eq!(validate_image_dimensions(&make_png_header(1920, 1080)).unwrap(), (1920, 1080));
+        // Over single-dimension limit (12289x100)
+        assert!(validate_image_dimensions(&make_png_header(12289, 100)).is_err());
+        // Over total pixel limit (7000x7000 = 49M > 36M)
+        assert!(validate_image_dimensions(&make_png_header(7000, 7000)).is_err());
+        // JPEG SOF0 pixel bomb (12000x4000 = 48M > 36M)
+        let mut jpg_bomb = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08];
+        jpg_bomb.extend_from_slice(&4000u16.to_be_bytes());
+        jpg_bomb.extend_from_slice(&12000u16.to_be_bytes());
+        jpg_bomb.extend_from_slice(&[0u8; 10]);
+        assert!(validate_image_dimensions(&jpg_bomb).is_err());
+        // GIF pixel bomb (10000x4000 = 40M > 36M)
+        let mut gif_bomb = b"GIF89a".to_vec();
+        gif_bomb.extend_from_slice(&10000u16.to_le_bytes());
+        gif_bomb.extend_from_slice(&4000u16.to_le_bytes());
+        assert!(validate_image_dimensions(&gif_bomb).is_err());
+        // Valid GIF (640x480)
+        let mut gif_ok = b"GIF89a".to_vec();
+        gif_ok.extend_from_slice(&640u16.to_le_bytes());
+        gif_ok.extend_from_slice(&480u16.to_le_bytes());
+        assert_eq!(validate_image_dimensions(&gif_ok).unwrap(), (640, 480));
+    }
+
+    #[test]
+    fn approved_send_paths_rejects_unapproved_and_consumes_approved_once() {
+        let dir = std::env::temp_dir().join(format!("visor-approve-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let allowed = dir.join("allowed.txt");
+        let forged = dir.join("forged.txt");
+        fs::write(&allowed, b"ok").unwrap();
+        fs::write(&forged, b"secret").unwrap();
+
+        let mut gate = ApprovedSendPaths::default();
+        // Unapproved path is rejected
+        assert!(gate.take_approved_paths(&[forged.to_string_lossy().to_string()]).is_err());
+        // Approving allows single-use consumption and deduplicates duplicate paths within one batch
+        gate.approve_paths(&[allowed.clone(), allowed.clone()]).unwrap();
+        let allowed_s = allowed.to_string_lossy().to_string();
+        let taken = gate.take_approved_paths(&[allowed_s.clone(), allowed_s.clone()]).unwrap();
+        assert_eq!(taken.len(), 1);
+        // Second consumption without re-approval is rejected
+        assert!(gate.take_approved_paths(&[allowed_s.clone()]).is_err());
+        // Two separate approvals grant exactly two consumptions
+        gate.approve_paths(&[allowed.clone()]).unwrap();
+        gate.approve_paths(&[allowed.clone()]).unwrap();
+        assert_eq!(gate.take_approved_paths(&[allowed_s.clone()]).unwrap().len(), 1);
+        assert_eq!(gate.take_approved_paths(&[allowed_s.clone()]).unwrap().len(), 1);
+        assert!(gate.take_approved_paths(&[allowed_s.clone()]).is_err());
+        // Atomic capacity cap (1024) rejects overflow without evicting existing pending grants
+        for _ in 0..MAX_APPROVED_SEND_ENTRIES {
+            gate.approve_paths(&[allowed.clone()]).unwrap();
+        }
+        let overflow_err = gate.approve_paths(&[forged.clone()]).unwrap_err();
+        assert!(overflow_err.contains("过多"));
+        // Existing grant is still intact (not evicted)
+        assert_eq!(gate.take_approved_paths(&[allowed_s]).unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_local_image_data_url_bounded_enforces_limit_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("visor-img-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let png_path = dir.join("ok.png");
+        let bomb_path = dir.join("bomb.png");
+        let big_path = dir.join("big.png");
+        let txt_path = dir.join("note.txt");
+        let sym_path = dir.join("link.png");
+
+        fs::write(&png_path, make_png_header(128, 128)).unwrap();
+        fs::write(&bomb_path, make_png_header(9000, 9000)).unwrap();
+        fs::write(&big_path, vec![0u8; 64]).unwrap();
+        fs::write(&txt_path, b"hello").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&png_path, &sym_path).unwrap();
+
+        let data_url = read_local_image_data_url_bounded(&png_path, 64).unwrap();
+        assert!(data_url.starts_with("data:image/png;base64,"));
+
+        let bomb_err = read_local_image_data_url_bounded(&bomb_path, 64).unwrap_err();
+        assert!(bomb_err.contains("像素"));
+
+        let big_err = read_local_image_data_url_bounded(&big_path, 32).unwrap_err();
+        assert!(big_err.contains("超出"));
+
+        let txt_err = read_local_image_data_url_bounded(&txt_path, 32).unwrap_err();
+        assert!(txt_err.contains("不支持"));
+
+        #[cfg(unix)]
+        {
+            let sym_err = read_local_image_data_url_bounded(&sym_path, 64).unwrap_err();
+            assert!(sym_err.contains("符号链接"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transfer_registry_resolves_by_exact_binding_index_and_sha256() {
+        let dir = std::env::temp_dir().join(format!("visor-reg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dir_a = dir.join("a");
+        let dir_b = dir.join("b");
+        let dl_dir = dir.join("downloads");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&dl_dir).unwrap();
+
+        // Two identically named & identically sized files in different directories
+        let file_a = dir_a.join("same.png");
+        let file_b = dir_b.join("same.png");
+        fs::write(&file_a, b"AAAAAA").unwrap();
+        fs::write(&file_b, b"BBBBBB").unwrap();
+
+        let photo = dl_dir.join("demo.png");
+        fs::write(&photo, b"123456").unwrap();
+        let (_, photo_sha) = sha256_file_bounded(&photo, 1024).unwrap();
+
+        let script = dl_dir.join("run.command");
+        fs::write(&script, b"#!/bin/sh").unwrap();
+        let (_, script_sha) = sha256_file_bounded(&script, 1024).unwrap();
+
+        let secret = dl_dir.join("secret.png");
+        fs::write(&secret, b"topsecret").unwrap();
+        let (_, secret_sha) = sha256_file_bounded(&secret, 1024).unwrap();
+        let sym = dl_dir.join("sym.png");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, &sym).unwrap();
+
+        let idx_path = dir.join("mac_transfer_index.json");
+        let reg_lock = Mutex::new(TransferRegistry::load(idx_path.clone()));
+
+        // Exact 1-to-1 sent registration binds each transfer_id to its own distinct path
+        let mut sent_a = serde_json::json!({"id": "send_a", "filename": "same.png", "size_bytes": 6});
+        let mut sent_b = serde_json::json!({"id": "send_b", "filename": "same.png", "size_bytes": 6});
+        TransferRegistry::register_single_sent_unlocked(&reg_lock, &file_a, &mut sent_a);
+        TransferRegistry::register_single_sent_unlocked(&reg_lock, &file_b, &mut sent_b);
+        assert_eq!(TransferRegistry::resolve_verified_path_unlocked(&reg_lock, "send_a", &dl_dir).unwrap(), file_a);
+        assert_eq!(TransferRegistry::resolve_verified_path_unlocked(&reg_lock, "send_b", &dl_dir).unwrap(), file_b);
+
+        // Reload from persisted index and confirm exact mapping survives restart
+        let reloaded = Mutex::new(TransferRegistry::load(idx_path));
+        assert_eq!(TransferRegistry::resolve_verified_path_unlocked(&reloaded, "send_a", &dl_dir).unwrap(), file_a);
+        assert_eq!(TransferRegistry::resolve_verified_path_unlocked(&reloaded, "send_b", &dl_dir).unwrap(), file_b);
+
+        // Replacing file_b with a DIFFERENT file of the EXACT SAME size must be rejected!
+        let replaced_tmp = dir_b.join("replacement.tmp");
+        fs::write(&replaced_tmp, b"CCCCCC").unwrap();
+        fs::rename(&replaced_tmp, &file_b).unwrap();
+        assert!(TransferRegistry::resolve_verified_path_unlocked(&reloaded, "send_b", &dl_dir).is_err());
+
+        let mut items = vec![
+            serde_json::json!({"id": "t_ok", "filename": "demo.png", "size_bytes": 6, "sha256": photo_sha, "cloud_ready": true}),
+            serde_json::json!({"id": "t_no_sha", "filename": "demo.png", "size_bytes": 6, "cloud_ready": true}),
+            serde_json::json!({"id": "t_bad_sha", "filename": "demo.png", "size_bytes": 6, "sha256": "0000000000000000", "cloud_ready": true}),
+            serde_json::json!({"id": "t_exec", "filename": "run.command", "size_bytes": 9, "sha256": script_sha, "cloud_ready": true}),
+            serde_json::json!({"id": "t_sym", "filename": "sym.png", "size_bytes": 9, "sha256": secret_sha, "cloud_ready": true}),
+            serde_json::json!({"id": "t_missing", "filename": "remote_only.png", "size_bytes": 100, "sha256": photo_sha, "cloud_ready": true}),
+        ];
+        TransferRegistry::enrich_list_unlocked(&reloaded, &dl_dir, &mut items);
+
+        assert_eq!(items[0]["local_ready"], serde_json::Value::Bool(true));
+        assert_eq!(items[0]["can_open"], serde_json::Value::Bool(true));
+        // Without SHA-256 or prior persisted index entry, must NOT guess by name+size
+        assert_eq!(items[1]["local_ready"], serde_json::Value::Bool(false));
+        // Wrong SHA-256 must NOT match
+        assert_eq!(items[2]["local_ready"], serde_json::Value::Bool(false));
+        // Executable is local_ready=true but can_open=false
+        assert_eq!(items[3]["local_ready"], serde_json::Value::Bool(true));
+        assert_eq!(items[3]["can_open"], serde_json::Value::Bool(false));
+        #[cfg(unix)]
+        assert_eq!(items[4]["local_ready"], serde_json::Value::Bool(false));
+        assert_eq!(items[5]["local_ready"], serde_json::Value::Bool(false));
+
+        assert_eq!(TransferRegistry::resolve_verified_path_unlocked(&reloaded, "t_ok", &dl_dir).unwrap(), photo);
+        assert!(TransferRegistry::resolve_verified_path_unlocked(&reloaded, "../etc/passwd", &dl_dir).is_err());
+        assert!(TransferRegistry::resolve_verified_path_unlocked(&reloaded, "t_unknown", &dl_dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_identity_cache_reuses_digest_for_unchanged_identity_and_evicts_at_cap() {
+        let dir = std::env::temp_dir().join(format!("visor-shacache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cand = dir.join("same_size.bin");
+        fs::write(&cand, b"123456").unwrap();
+        let meta1 = verify_regular_non_symlink(&cand).unwrap();
+
+        let cache = Mutex::new(Sha256IdentityCache::default());
+        let (sz1, d1) = sha256_file_cached_for_scan(&cache, &cand, &meta1, true).unwrap();
+        let (sz2, d2) = sha256_file_cached_for_scan(&cache, &cand, &meta1, true).unwrap();
+        assert_eq!(sz1, 6);
+        assert_eq!(sz2, 6);
+        assert_eq!(d1, d2);
+        assert_eq!(cache.lock().unwrap().computations, 1);
+
+        // Replacing the file with same size but new content changes identity and recomputes hash
+        let tmp = dir.join("replace.tmp");
+        fs::write(&tmp, b"654321").unwrap();
+        fs::rename(&tmp, &cand).unwrap();
+        let meta2 = verify_regular_non_symlink(&cand).unwrap();
+        let (_, d3) = sha256_file_cached_for_scan(&cache, &cand, &meta2, true).unwrap();
+        assert_ne!(d1, d3);
+        assert_eq!(cache.lock().unwrap().computations, 2);
+
+        // Capacity bound holds at <= MAX_SHA256_CACHE_ENTRIES
+        {
+            let mut guard = cache.lock().unwrap();
+            for i in 0..(MAX_SHA256_CACHE_ENTRIES + 20) {
+                let k = Sha256CacheKey {
+                    id: FileIdentity {
+                        dev: 1,
+                        ino: (i + 1000) as u64,
+                        mtime_sec: 1,
+                        mtime_nsec: 1,
+                    },
+                    size: 6,
+                };
+                guard.insert(k, format!("{:064x}", i));
+            }
+            assert_eq!(guard.map.len(), MAX_SHA256_CACHE_ENTRIES);
+            assert_eq!(guard.order.len(), MAX_SHA256_CACHE_ENTRIES);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_verified_path_rejects_in_place_overwrite_with_preserved_mtime() {
+        let dir = std::env::temp_dir().join(format!("visor-mtime-tamper-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cand = dir.join("tamper.bin");
+        fs::write(&cand, b"123456").unwrap();
+        let orig_mtime = fs::metadata(&cand).unwrap().modified().unwrap();
+        let (_, orig_sha) = sha256_file_bounded(&cand, 1024).unwrap();
+
+        // 1. Pre-warm registry & global scan_sha256_cache via list polling
+        let reg_lock = Mutex::new(TransferRegistry::load(dir.join("idx.json")));
+        let mut items = vec![serde_json::json!({
+            "id": "t_mtime",
+            "filename": "tamper.bin",
+            "size_bytes": 6,
+            "sha256": orig_sha,
+            "cloud_ready": true
+        })];
+        TransferRegistry::enrich_list_unlocked(&reg_lock, &dir, &mut items);
+        assert_eq!(items[0]["local_ready"], serde_json::Value::Bool(true));
+
+        // 2. Overwrite file IN-PLACE with same length and restore original mtime (same dev/ino/size/mtime!)
+        {
+            let mut f = OpenOptions::new().write(true).open(&cand).unwrap();
+            f.write_all(b"654321").unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+
+        // 3. Strong resolution MUST reject the tampered file and MUST NOT resurrect it from scan_sha256_cache!
+        assert!(TransferRegistry::resolve_verified_path_unlocked(&reg_lock, "t_mtime", &dir).is_err());
+
+        // 4. Subsequent list polling also sees local_ready=false because the cache entry was refreshed
+        TransferRegistry::enrich_list_unlocked(&reg_lock, &dir, &mut items);
+        assert_eq!(items[0]["local_ready"], serde_json::Value::Bool(false));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_transfer_to_dir_supports_zero_byte_and_enforces_sha256() {
+        let dir = std::env::temp_dir().join(format!("visor-dl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 512];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    if req.contains("/empty_id/") {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc");
+                    }
+                }
+            }
+        });
+
+        let base = format!("http://{}", addr);
+        let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let abc_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        // 1. Legal 0-byte file passes size & SHA-256 verification
+        let (p_empty, sz_empty, h_empty) =
+            download_transfer_to_dir(&base, "tok", "empty_id", "empty.txt", 0, empty_sha, &dir).unwrap();
+        assert_eq!(sz_empty, 0);
+        assert_eq!(h_empty, empty_sha);
+        assert!(p_empty.exists());
+
+        // 2. Non-empty file with matching SHA-256 succeeds
+        let (p_abc, sz_abc, h_abc) =
+            download_transfer_to_dir(&base, "tok", "abc_ok", "abc.txt", 3, abc_sha, &dir).unwrap();
+        assert_eq!(sz_abc, 3);
+        assert_eq!(h_abc, abc_sha);
+        assert_eq!(fs::read(&p_abc).unwrap(), b"abc");
+
+        // 3. Mismatched SHA-256 fails and cleans up .part temp file
+        let err = download_transfer_to_dir(&base, "tok", "abc_bad", "bad.txt", 3, "deadbeef", &dir).unwrap_err();
+        assert!(err.contains("SHA-256"));
+        let leftover_parts: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftover_parts.is_empty());
+
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_remote_bytes_bounded_rejects_oversized_content_length_and_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 512];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    if req.contains("/ok") {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nABCD");
+                    } else if req.contains("/big-header") {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\n");
+                    } else {
+                        // Chunked without Content-Length exceeding bound
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n");
+                    }
+                }
+            }
+        });
+
+        let ok = fetch_remote_bytes_bounded(&format!("http://{}/ok", addr), None, 16).unwrap();
+        assert_eq!(ok, b"ABCD");
+
+        let err_header = fetch_remote_bytes_bounded(&format!("http://{}/big-header", addr), None, 16);
+        assert!(err_header.is_err());
+
+        let err_stream = fetch_remote_bytes_bounded(&format!("http://{}/big-stream", addr), None, 16);
+        assert!(err_stream.is_err());
+
+        let _ = handle.join();
     }
 }
 
@@ -1094,7 +2800,7 @@ fn handle_ipc(
             }
         }
         "transfer_send_files" => {
-            let mut paths: Vec<String> = msg
+            let mut raw_paths: Vec<String> = msg
                 .payload
                 .get("paths")
                 .and_then(|v| v.as_array())
@@ -1106,9 +2812,32 @@ fn handle_ipc(
                 })
                 .unwrap_or_default();
             let pick = msg.payload.get("pick").and_then(|v| v.as_bool()).unwrap_or(false);
-            if paths.is_empty() && pick {
+            let pick_only = msg.payload.get("pick_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            if raw_paths.is_empty() && pick {
                 match pick_files_with_macos_dialog() {
-                    Ok(chosen) => paths = chosen,
+                    Ok(chosen) => {
+                        let chosen_paths: Vec<PathBuf> = chosen.iter().map(PathBuf::from).collect();
+                        if let Err(e) = approved_send_paths().lock().unwrap().approve_paths(&chosen_paths) {
+                            return IpcReply {
+                                id: msg.id,
+                                ok: false,
+                                data: serde_json::Value::Null,
+                                error: Some(e),
+                            };
+                        }
+                        if pick_only {
+                            return IpcReply {
+                                id: msg.id,
+                                ok: true,
+                                data: serde_json::json!({
+                                    "cancelled": chosen.is_empty(),
+                                    "paths": chosen,
+                                }),
+                                error: None,
+                            };
+                        }
+                        raw_paths = chosen;
+                    }
                     Err(e) => {
                         return IpcReply {
                             id: msg.id,
@@ -1119,7 +2848,7 @@ fn handle_ipc(
                     }
                 }
             }
-            if paths.is_empty() {
+            if raw_paths.is_empty() {
                 return IpcReply {
                     id: msg.id,
                     ok: true,
@@ -1127,36 +2856,75 @@ fn handle_ipc(
                     error: None,
                 };
             }
-            let body = serde_json::json!({ "paths": paths });
-            match curl_local_daemon_api(&host_state_path, "POST", "/local/send", Some(&body)) {
-                Ok((status, data)) if (200..300).contains(&status) => IpcReply {
-                    id: msg.id,
-                    ok: true,
-                    data,
-                    error: None,
-                },
-                Ok((status, data)) => IpcReply {
+            let approved = match approved_send_paths().lock().unwrap().take_approved_paths(&raw_paths) {
+                Ok(p) => p,
+                Err(e) => {
+                    return IpcReply {
+                        id: msg.id,
+                        ok: false,
+                        data: serde_json::Value::Null,
+                        error: Some(e),
+                    };
+                }
+            };
+
+            let mut sent_items: Vec<serde_json::Value> = Vec::new();
+            let mut send_errors: Vec<String> = Vec::new();
+            for src_path in approved {
+                let body = serde_json::json!({ "paths": [src_path.to_string_lossy()] });
+                match curl_local_daemon_api(&host_state_path, "POST", "/local/send", Some(&body)) {
+                    Ok((status, mut data)) if (200..300).contains(&status) => {
+                        if let Some(arr) = data.get_mut("items").and_then(|v| v.as_array_mut()) {
+                            if let Some(item) = arr.first_mut() {
+                                TransferRegistry::register_single_sent_unlocked(
+                                    transfer_registry(),
+                                    &src_path,
+                                    item,
+                                );
+                                sent_items.push(item.clone());
+                            }
+                        }
+                        if let Some(errs) = data.get("errors").and_then(|v| v.as_array()) {
+                            for e in errs {
+                                if let Some(s) = e.as_str() {
+                                    send_errors.push(s.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Ok((status, data)) => {
+                        send_errors.push(format!(
+                            "{} (HTTP {})",
+                            data.get("error").and_then(|v| v.as_str()).unwrap_or("发送文件失败"),
+                            status
+                        ));
+                    }
+                    Err(e) => send_errors.push(e),
+                }
+            }
+            if sent_items.is_empty() && !send_errors.is_empty() {
+                return IpcReply {
                     id: msg.id,
                     ok: false,
                     data: serde_json::Value::Null,
-                    error: Some(format!(
-                        "{} (HTTP {})",
-                        data.get("error").and_then(|v| v.as_str()).unwrap_or("发送文件失败"),
-                        status
-                    )),
-                },
-                Err(e) => IpcReply {
-                    id: msg.id,
-                    ok: false,
-                    data: serde_json::Value::Null,
-                    error: Some(e),
-                },
+                    error: Some(send_errors[0].clone()),
+                };
+            }
+            IpcReply {
+                id: msg.id,
+                ok: true,
+                data: serde_json::json!({ "items": sent_items, "errors": send_errors }),
+                error: None,
             }
         }
 
         "transfer_list" => {
-            if let Ok((status, data)) = curl_local_daemon_api(&host_state_path, "GET", "/local/transfers", None) {
+            let dl_dir = downloads_dir_path();
+            if let Ok((status, mut data)) = curl_local_daemon_api(&host_state_path, "GET", "/local/transfers", None) {
                 if (200..300).contains(&status) {
+                    if let Some(arr) = data.get_mut("items").and_then(|v| v.as_array_mut()) {
+                        TransferRegistry::enrich_list_unlocked(transfer_registry(), &dl_dir, arr);
+                    }
                     return IpcReply {
                         id: msg.id,
                         ok: true,
@@ -1175,12 +2943,17 @@ fn handle_ipc(
             };
             let url = format!("{}/api/v1/node/transfers?limit=30", server);
             match curl_json_api("GET", &url, Some(&token), None) {
-                Ok((status, data)) if (200..300).contains(&status) => IpcReply {
-                    id: msg.id,
-                    ok: true,
-                    data,
-                    error: None,
-                },
+                Ok((status, mut data)) if (200..300).contains(&status) => {
+                    if let Some(arr) = data.get_mut("items").and_then(|v| v.as_array_mut()) {
+                        TransferRegistry::enrich_list_unlocked(transfer_registry(), &dl_dir, arr);
+                    }
+                    IpcReply {
+                        id: msg.id,
+                        ok: true,
+                        data,
+                        error: None,
+                    }
+                }
                 Ok((status, data)) => IpcReply {
                     id: msg.id,
                     ok: false,
@@ -1200,6 +2973,104 @@ fn handle_ipc(
             }
         }
 
+        "transfer_download" => {
+            let tid = msg
+                .payload
+                .get("id")
+                .or_else(|| msg.payload.get("transfer_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !is_valid_safe_id(tid) {
+                return IpcReply {
+                    id: msg.id,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some("无效的传输 ID".into()),
+                };
+            }
+            let dl_dir = downloads_dir_path();
+            if let Ok(existing) = TransferRegistry::resolve_verified_path_unlocked(transfer_registry(), tid, &dl_dir) {
+                let can_open = !is_blocked_open_path(&existing);
+                return IpcReply {
+                    id: msg.id,
+                    ok: true,
+                    data: serde_json::json!({
+                        "id": tid,
+                        "local_ready": true,
+                        "can_open": can_open,
+                    }),
+                    error: None,
+                };
+            }
+            let Some((server, token, _, _)) = read_node_credentials(&cfg_path) else {
+                return IpcReply {
+                    id: msg.id,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some("本机尚未注册节点".into()),
+                };
+            };
+            let mut meta = transfer_registry().lock().unwrap().get_meta(tid);
+            if meta.is_none() {
+                if let Ok(mut list_data) = fetch_authoritative_transfer_list(&host_state_path, &cfg_path) {
+                    if let Some(arr) = list_data.get_mut("items").and_then(|v| v.as_array_mut()) {
+                        TransferRegistry::enrich_list_unlocked(transfer_registry(), &dl_dir, arr);
+                    }
+                    meta = transfer_registry().lock().unwrap().get_meta(tid);
+                }
+            }
+            let Some(auth_meta) = meta else {
+                return IpcReply {
+                    id: msg.id,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some("未找到对应的权威传输记录，请先刷新列表".into()),
+                };
+            };
+            if !auth_meta.cloud_ready {
+                return IpcReply {
+                    id: msg.id,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some("云端文件尚未就绪，请稍后重试".into()),
+                };
+            }
+            match download_transfer_to_dir(
+                &server,
+                &token,
+                tid,
+                &auth_meta.filename,
+                auth_meta.size_bytes,
+                &auth_meta.sha256,
+                &dl_dir,
+            ) {
+                Ok((saved, sz, digest)) => {
+                    let can_open = !is_blocked_open_path(&saved);
+                    transfer_registry()
+                        .lock()
+                        .unwrap()
+                        .register_downloaded(tid, saved, sz, digest);
+                    IpcReply {
+                        id: msg.id,
+                        ok: true,
+                        data: serde_json::json!({
+                            "id": tid,
+                            "local_ready": true,
+                            "can_open": can_open,
+                        }),
+                        error: None,
+                    }
+                }
+                Err(e) => IpcReply {
+                    id: msg.id,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some(e),
+                },
+            }
+        }
+
         "transfer_delete" => {
             let Some((server, token, _, _)) = read_node_credentials(&cfg_path) else {
                 return IpcReply {
@@ -1210,7 +3081,7 @@ fn handle_ipc(
                 };
             };
             let tid = msg.payload.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if tid.is_empty() || tid.contains('/') || tid.contains("..") {
+            if !is_valid_safe_id(tid) {
                 return IpcReply {
                     id: msg.id,
                     ok: false,
@@ -1220,12 +3091,15 @@ fn handle_ipc(
             }
             let url = format!("{}/api/v1/node/transfers/{}", server, tid);
             match curl_json_api("DELETE", &url, Some(&token), None) {
-                Ok((status, data)) if (200..300).contains(&status) => IpcReply {
-                    id: msg.id,
-                    ok: true,
-                    data,
-                    error: None,
-                },
+                Ok((status, data)) if (200..300).contains(&status) => {
+                    transfer_registry().lock().unwrap().remove(tid);
+                    IpcReply {
+                        id: msg.id,
+                        ok: true,
+                        data,
+                        error: None,
+                    }
+                }
                 Ok((status, data)) => IpcReply {
                     id: msg.id,
                     ok: false,
@@ -1384,26 +3258,156 @@ fn handle_ipc(
             }
         }
 
-        "reveal_in_finder" => {
-            let raw_path = msg.payload.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let target = if raw_path.is_empty() {
-                let d = home_dir().join("Downloads/Visor");
-                let _ = fs::create_dir_all(&d);
-                d
-            } else {
-                PathBuf::from(raw_path)
-            };
-            let res = if target.is_file() {
-                Command::new("/usr/bin/open").args(["-R", &target.to_string_lossy()]).spawn()
-            } else {
-                let dir = if target.exists() {
-                    target
-                } else {
-                    let d = home_dir().join("Downloads/Visor");
-                    let _ = fs::create_dir_all(&d);
-                    d
+        "open_local_file" => {
+            let tid = msg
+                .payload
+                .get("transfer_id")
+                .or_else(|| msg.payload.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !is_valid_safe_id(tid) {
+                return IpcReply {
+                    id: msg.id,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some("仅允许按可信传输 ID 打开已下载文件".into()),
                 };
-                Command::new("/usr/bin/open").arg(&dir).spawn()
+            }
+            let dl_dir = downloads_dir_path();
+            let target = match TransferRegistry::resolve_verified_path_unlocked(transfer_registry(), tid, &dl_dir) {
+                Ok(p) => p,
+                Err(e) => {
+                    return IpcReply {
+                        id: msg.id,
+                        ok: false,
+                        data: serde_json::Value::Null,
+                        error: Some(e),
+                    };
+                }
+            };
+            if let Err(e) = verify_regular_non_symlink(&target) {
+                return IpcReply {
+                    id: msg.id,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some(e),
+                };
+            }
+            if is_blocked_open_path(&target) {
+                return IpcReply {
+                    id: msg.id,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some("出于安全限制，不允许直接运行此类型文件，请使用「在访达显示」查看".into()),
+                };
+            }
+            match Command::new("/usr/bin/open").arg(&target).spawn() {
+                Ok(_) => IpcReply {
+                    id: msg.id,
+                    ok: true,
+                    data: serde_json::json!({ "opened": true }),
+                    error: None,
+                },
+                Err(e) => IpcReply {
+                    id: msg.id,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some(format!("打开文件失败: {}", e)),
+                },
+            }
+        }
+
+        "media_preview" => {
+            let kind = msg.payload.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let res = match kind {
+                "transfer_image" => {
+                    let tid = msg
+                        .payload
+                        .get("transfer_id")
+                        .or_else(|| msg.payload.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !is_valid_safe_id(tid) {
+                        Err("无效的传输 ID".to_string())
+                    } else {
+                        let dl_dir = downloads_dir_path();
+                        let local_res = TransferRegistry::resolve_verified_path_unlocked(transfer_registry(), tid, &dl_dir);
+                        match local_res {
+                            Ok(path) => read_local_image_data_url_bounded(&path, MAX_MEDIA_PREVIEW_BYTES),
+                            Err(_) => {
+                                let meta = transfer_registry().lock().unwrap().get_meta(tid);
+                                match meta {
+                                    Some(m) if m.cloud_ready && m.size_bytes <= MAX_MEDIA_PREVIEW_BYTES => {
+                                        if let Some((server, token, _, _)) = read_node_credentials(&cfg_path) {
+                                            let url = format!("{}/api/v1/node/transfers/{}/download", server, tid);
+                                            fetch_remote_bytes_bounded(&url, Some(&token), MAX_MEDIA_PREVIEW_BYTES)
+                                                .and_then(|bytes| {
+                                                    let _ = validate_image_dimensions(&bytes)?;
+                                                    let mime = image_mime_from_hint(&m.mime_type, &m.filename);
+                                                    Ok(format!("data:{};base64,{}", mime, base64_encode(&bytes)))
+                                                })
+                                        } else {
+                                            Err("本机尚未注册节点".to_string())
+                                        }
+                                    }
+                                    _ => Err("图片尚未下载到本地或超出预览限制".to_string()),
+                                }
+                            }
+                        }
+                    }
+                }
+                "clipboard_image" => {
+                    let id = msg.payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let mime = msg.payload.get("mime_type").and_then(|v| v.as_str()).unwrap_or("image/png");
+                    fetch_clipboard_image_data_url(&cfg_path, id, mime)
+                }
+                _ => Err("不支持的预览类型".to_string()),
+            };
+            match res {
+                Ok(data_url) => IpcReply {
+                    id: msg.id,
+                    ok: true,
+                    data: serde_json::json!({ "data_url": data_url }),
+                    error: None,
+                },
+                Err(e) => IpcReply {
+                    id: msg.id,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some(e),
+                },
+            }
+        }
+
+        "reveal_in_finder" => {
+            let tid = msg
+                .payload
+                .get("transfer_id")
+                .or_else(|| msg.payload.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let raw_path = msg.payload.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let dl_dir = downloads_dir_path();
+
+            let res = if !tid.is_empty() {
+                match TransferRegistry::resolve_verified_path_unlocked(transfer_registry(), tid, &dl_dir) {
+                    Ok(target) => Command::new("/usr/bin/open")
+                        .args(["-R", &target.to_string_lossy()])
+                        .spawn()
+                        .map_err(|e| format!("打开访达失败: {}", e)),
+                    Err(e) => Err(e),
+                }
+            } else if raw_path.is_empty() {
+                let _ = fs::create_dir_all(&dl_dir);
+                Command::new("/usr/bin/open")
+                    .arg(&dl_dir)
+                    .spawn()
+                    .map_err(|e| format!("打开访达失败: {}", e))
+            } else {
+                Err("仅支持按可信传输 ID 定位文件".to_string())
             };
             match res {
                 Ok(_) => IpcReply {
@@ -1416,7 +3420,7 @@ fn handle_ipc(
                     id: msg.id,
                     ok: false,
                     data: serde_json::Value::Null,
-                    error: Some(format!("打开访达失败: {}", e)),
+                    error: Some(e),
                 },
             }
         }
@@ -1824,7 +3828,7 @@ fn handle_ipc(
             };
             let server = msg.payload["server"].as_str().unwrap_or(DEFAULT_SERVER_URL);
             let code = msg.payload["code"].as_str().unwrap_or("").trim();
-            let name = msg.payload["name"].as_str().unwrap_or("主力Mac").trim();
+            let name = msg.payload["name"].as_str().unwrap_or("我的 Mac").trim();
             let group = msg.payload["group"].as_str().unwrap_or("主控").trim();
             let tags = msg.payload["tags"].as_str().unwrap_or("Visor").trim();
             if code.len() != 6 {
@@ -2187,10 +4191,16 @@ fn main() -> wry::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let window = WindowBuilder::new()
+    let window_builder = WindowBuilder::new()
         .with_title("Visor · 灵镜")
-        .with_inner_size(LogicalSize::new(1040.0, 720.0))
-        .with_min_inner_size(LogicalSize::new(900.0, 620.0))
+        .with_inner_size(LogicalSize::new(500.0, 600.0))
+        .with_min_inner_size(LogicalSize::new(430.0, 480.0));
+    #[cfg(target_os = "macos")]
+    let window_builder = window_builder
+        .with_titlebar_transparent(true)
+        .with_title_hidden(true)
+        .with_fullsize_content_view(true);
+    let window = window_builder
         .build(&event_loop)
         .expect("failed to create window");
 
@@ -2260,16 +4270,29 @@ fn main() -> wry::Result<()> {
                 true
             }
             DragDropEvent::Drop { paths, .. } => {
-                let strs: Vec<String> = paths
-                    .into_iter()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect();
-                if let Ok(json_paths) = serde_json::to_string(&strs) {
-                    let js = format!(
-                        "window.__visorDragDrop && window.__visorDragDrop('drop', {});",
-                        json_paths
-                    );
-                    let _ = proxy_for_drop.send_event(UserEvent::EvalJs(js));
+                match approved_send_paths().lock().unwrap().approve_paths(&paths) {
+                    Ok(approved) => {
+                        let strs: Vec<String> = approved
+                            .into_iter()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect();
+                        if let Ok(json_paths) = serde_json::to_string(&strs) {
+                            let js = format!(
+                                "window.__visorDragDrop && window.__visorDragDrop('drop', {});",
+                                json_paths
+                            );
+                            let _ = proxy_for_drop.send_event(UserEvent::EvalJs(js));
+                        }
+                    }
+                    Err(msg) => {
+                        if let Ok(json_msg) = serde_json::to_string(&msg) {
+                            let js = format!(
+                                "window.__visorDragDrop && window.__visorDragDrop('reject', {});",
+                                json_msg
+                            );
+                            let _ = proxy_for_drop.send_event(UserEvent::EvalJs(js));
+                        }
+                    }
                 }
                 true
             }
@@ -2277,19 +4300,67 @@ fn main() -> wry::Result<()> {
         })
         .with_ipc_handler(move |req| {
             let body = req.body().to_string();
-            let mgr = Arc::clone(&mgr_for_ipc);
-            let vd = Arc::clone(&vd_for_ipc);
-            let notif = Arc::clone(&notifier_for_ipc);
             let proxy = proxy.clone();
-            std::thread::spawn(move || {
-                if let Ok(msg) = serde_json::from_str::<IpcMessage>(&body) {
+            if let Ok(msg) = serde_json::from_str::<IpcMessage>(&body) {
+                match msg.cmd.as_str() {
+                    "window_drag" => {
+                        let _ = proxy.send_event(UserEvent::DragWindow);
+                        if msg.id.is_some() {
+                            let reply = IpcReply {
+                                id: msg.id,
+                                ok: true,
+                                data: serde_json::json!({ "dragged": true }),
+                                error: None,
+                            };
+                            if let Ok(json_str) = serde_json::to_string(&reply) {
+                                let js = format!(
+                                    "window.__visorIpcCallback && window.__visorIpcCallback({});",
+                                    json_str
+                                );
+                                let _ = proxy.send_event(UserEvent::EvalJs(js));
+                            }
+                        }
+                        return;
+                    }
+                    "set_theme" => {
+                        let mode = msg
+                            .payload
+                            .get("mode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("system")
+                            .to_string();
+                        let theme_opt = parse_theme_mode(&mode);
+                        let _ = proxy.send_event(UserEvent::SetTheme(theme_opt));
+                        if msg.id.is_some() {
+                            let reply = IpcReply {
+                                id: msg.id,
+                                ok: true,
+                                data: serde_json::json!({ "mode": mode }),
+                                error: None,
+                            };
+                            if let Ok(json_str) = serde_json::to_string(&reply) {
+                                let js = format!(
+                                    "window.__visorIpcCallback && window.__visorIpcCallback({});",
+                                    json_str
+                                );
+                                let _ = proxy.send_event(UserEvent::EvalJs(js));
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                let mgr = Arc::clone(&mgr_for_ipc);
+                let vd = Arc::clone(&vd_for_ipc);
+                let notif = Arc::clone(&notifier_for_ipc);
+                std::thread::spawn(move || {
                     let reply = handle_ipc(msg, &mgr, &vd, &notif);
                     if let Ok(json_str) = serde_json::to_string(&reply) {
                         let js = format!("window.__visorIpcCallback && window.__visorIpcCallback({});", json_str);
                         let _ = proxy.send_event(UserEvent::EvalJs(js));
                     }
-                }
-            });
+                });
+            }
         })
         .build(&window)?;
 
@@ -2321,6 +4392,29 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::EvalJs(script)) => {
                 let _ = webview.evaluate_script(&script);
             }
+            Event::UserEvent(UserEvent::DragWindow) => {
+                #[cfg(target_os = "macos")]
+                {
+                    if is_left_mouse_button_pressed() {
+                        let _ = window.drag_window();
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = window.drag_window();
+                }
+            }
+            Event::UserEvent(UserEvent::SetTheme(theme_opt)) => {
+                window.set_theme(theme_opt);
+                let resolved = match theme_opt.unwrap_or_else(|| window.theme()) {
+                    Theme::Dark => "dark",
+                    _ => "light",
+                };
+                let _ = webview.evaluate_script(&format!(
+                    "window.__visorSystemTheme && window.__visorSystemTheme('{}');",
+                    resolved
+                ));
+            }
             Event::UserEvent(UserEvent::FocusBlockedTarget(target)) => {
                 window.set_visible(true);
                 window.set_minimized(false);
@@ -2342,6 +4436,19 @@ fn main() -> wry::Result<()> {
                 // Keep visor-daemon alive in background when user clicks red close button (standard macOS UX)
                 window.set_visible(false);
                 sync_window_visibility(&webview, false);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::ThemeChanged(theme),
+                ..
+            } => {
+                let resolved = match theme {
+                    Theme::Dark => "dark",
+                    _ => "light",
+                };
+                let _ = webview.evaluate_script(&format!(
+                    "window.__visorSystemTheme && window.__visorSystemTheme('{}');",
+                    resolved
+                ));
             }
             Event::Reopen { .. } => {
                 window.set_visible(true);
