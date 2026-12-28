@@ -1,13 +1,11 @@
 package com.visor.app.data
 
 import android.content.ClipData
-import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.os.Build
 import android.util.Base64
 import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
@@ -43,6 +41,7 @@ object ClipboardSyncHelper {
 
     private val lock = Any()
     private val recentWrittenHashes = LinkedHashMap<String, Long>()
+    private val recentPushedHashes = LinkedHashMap<String, Long>()
     private var lastPushedHash: String = ""
     private var lastPushedAtMs: Long = 0L
 
@@ -91,8 +90,18 @@ object ClipboardSyncHelper {
         synchronized(lock) {
             lastPushedHash = hash
             lastPushedAtMs = System.currentTimeMillis()
+            // Both HTTP send paths reach this point even if the event socket is reconnecting.
+            recentPushedHashes.remove(hash)
+            recentPushedHashes[hash] = lastPushedAtMs
+            if (recentPushedHashes.size > 64) recentPushedHashes.remove(recentPushedHashes.keys.first())
         }
     }
+
+    internal fun wasRecentlyPushed(hash: String, nowMs: Long = System.currentTimeMillis()): Boolean =
+        synchronized(lock) {
+            val sent = recentPushedHashes[hash] ?: return@synchronized false
+            nowMs - sent in 0L..30_000L
+        }
 
     private fun pruneOldLocked(now: Long, ttlMs: Long) {
         val it = recentWrittenHashes.entries.iterator()
@@ -107,18 +116,15 @@ object ClipboardSyncHelper {
         val clip = snapshot ?: runCatching { cm.primaryClip }.getOrNull() ?: return null
         if (clip.itemCount <= 0) return null
 
-        // Skip sensitive password-manager clips marked EXTRA_IS_SENSITIVE on Android 13+
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val extras = clip.description?.extras
-            if (extras != null && extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false)) {
-                return null
-            }
-        }
+        // The same extras key can be supplied by password managers on older releases.
+        if (clip.description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true) return null
 
         val item = clip.getItemAt(0)
         // Our FileProvider images may be re-encoded on read, changing their SHA-256.
-        if (automatic && item.uri?.authority == "${context.packageName}.fileprovider" &&
-            item.uri?.pathSegments?.firstOrNull() == "clipboard") return null
+        if (automatic && item.uri?.authority == "${context.packageName}.fileprovider") {
+            val path = item.uri?.pathSegments.orEmpty()
+            if (path.firstOrNull() == "clipboard" || path.take(2) == listOf("attachments", "transfers")) return null
+        }
         if (includeImage) {
             val uri = item.uri
             if (uri != null) {
@@ -133,6 +139,8 @@ object ClipboardSyncHelper {
             }
         }
 
+        // Do not expose a provider URI as clipboard text if its image grant expired.
+        if (item.uri?.scheme == "content" && item.text.isNullOrBlank()) return null
         val text = runCatching { item.coerceToText(context)?.toString() }.getOrNull().orEmpty()
         if (text.isBlank()) return null
         val bytes = text.toByteArray(Charsets.UTF_8)

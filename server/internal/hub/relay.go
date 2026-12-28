@@ -31,6 +31,7 @@ type relayFrame struct {
 type relayPeer struct {
 	conn         *websocket.Conn
 	ctrlCh       chan relayFrame
+	audioCh      chan relayFrame
 	videoCh      chan relayFrame
 	done         chan struct{}
 	closeOnce    sync.Once
@@ -44,6 +45,7 @@ func newRelayPeer(conn *websocket.Conn) *relayPeer {
 	return &relayPeer{
 		conn:    conn,
 		ctrlCh:  make(chan relayFrame, relayCtrlQueueCap),
+		audioCh: make(chan relayFrame, 16),
 		videoCh: make(chan relayFrame, relayVideoQueueCap),
 		done:    make(chan struct{}),
 	}
@@ -66,12 +68,21 @@ func (p *relayPeer) sendCtrl(msgType int, data []byte) bool {
 		return false
 	}
 	p.mu.Unlock()
+	frame := relayFrame{msgType: msgType, data: data}
+	if msgType == websocket.BinaryMessage {
+		// Video has its own queue. Audio and mic packets are disposable under pressure.
+		select {
+		case p.audioCh <- frame:
+			return true
+		default:
+			return false
+		}
+	}
+	// Backpressure text until the writer drains or its write deadline closes the peer.
 	select {
-	case p.ctrlCh <- relayFrame{msgType: msgType, data: data}:
+	case p.ctrlCh <- frame:
 		return true
 	case <-p.done:
-		return false
-	default:
 		return false
 	}
 }
@@ -124,7 +135,7 @@ func (p *relayPeer) writePump() {
 		p.close()
 	}()
 	for {
-		// Strictly prioritize control + audio frames over video bursts so clicks/scrolls stay instant.
+		// Drain pending control before accepting more audio or video.
 		select {
 		case <-p.done:
 			return
@@ -140,6 +151,11 @@ func (p *relayPeer) writePump() {
 		case <-p.done:
 			return
 		case f := <-p.ctrlCh:
+			_ = p.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+			if err := p.conn.WriteMessage(f.msgType, f.data); err != nil {
+				return
+			}
+		case f := <-p.audioCh:
 			_ = p.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
 			if err := p.conn.WriteMessage(f.msgType, f.data); err != nil {
 				return
@@ -207,7 +223,7 @@ func (s *relaySession) forwardViewerToHost(msgType int, data []byte) {
 	}
 	h := s.host
 	if h == nil {
-		if len(s.earlyToHost) < 12 {
+		if msgType == websocket.TextMessage && len(s.earlyToHost) < 12 {
 			cp := make([]byte, len(data))
 			copy(cp, data)
 			s.earlyToHost = append(s.earlyToHost, relayFrame{msgType: msgType, data: cp})
@@ -226,26 +242,29 @@ func (s *relaySession) attachHost(host *relayPeer) bool {
 		return false
 	}
 	old := s.host
+	// Flush the bounded pre-connect backlog before exposing the host to new inputs.
+	for _, f := range s.earlyToHost {
+		host.sendCtrl(f.msgType, f.data)
+	}
 	s.host = host
-	queued := s.earlyToHost
 	s.earlyToHost = nil
 	s.mu.Unlock()
 	if old != nil {
 		old.close()
-	}
-	for _, f := range queued {
-		host.sendCtrl(f.msgType, f.data)
 	}
 	return true
 }
 
 func (s *relaySession) slow() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.host != nil && time.Since(s.lastSlowAt) >= 150*time.Millisecond {
-		s.lastSlowAt = time.Now()
-		s.host.sendCtrl(websocket.TextMessage, []byte("SLOW relay"))
+	h := s.host
+	if h == nil || time.Since(s.lastSlowAt) < 150*time.Millisecond {
+		s.mu.Unlock()
+		return
 	}
+	s.lastSlowAt = time.Now()
+	s.mu.Unlock()
+	h.sendCtrl(websocket.TextMessage, []byte("SLOW relay"))
 }
 
 func (s *relaySession) forwardHostToViewer(msgType int, data []byte) {

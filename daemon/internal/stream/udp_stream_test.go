@@ -4,7 +4,20 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/imchao9/visor/daemon/internal/macos"
 )
+
+func TestKeyboardInputsAreDiscrete(t *testing.T) {
+	for _, action := range []string{"wake_screen", "type", "type_enter", "hotkey", "press_key"} {
+		if !macos.IsKeyboardInput(action) || !isDiscreteUDPAction(action) {
+			t.Fatalf("keyboard action %q needs delivery confirmation and error reporting", action)
+		}
+	}
+	if macos.IsKeyboardInput("click") || macos.IsKeyboardInput("scroll") {
+		t.Fatal("pointer input must not report keyboard failure")
+	}
+}
 
 func TestDiscreteUDPActionAndDedup(t *testing.T) {
 	if isDiscreteUDPAction("move") || isDiscreteUDPAction("mouse_drag") || isDiscreteUDPAction("scroll") {

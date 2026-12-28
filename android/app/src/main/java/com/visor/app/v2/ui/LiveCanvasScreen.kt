@@ -37,7 +37,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -132,6 +134,8 @@ fun LiveCanvasScreen(
     gestures: GestureInputController,
     showGestureGuide: Boolean,
     imeDockOpen: Boolean,
+    macOpen: Boolean,
+    onOpenMac: () -> Unit,
     imeSkydiveMode: Boolean,
     imeFocusSeq: Long,
     onDismissGestureGuide: () -> Unit,
@@ -140,7 +144,7 @@ fun LiveCanvasScreen(
     onOpenImeDock: (skydiveMode: Boolean) -> Unit,
     onCloseImeDock: () -> Unit,
     onToggleImeTarget: () -> Unit,
-    onSendTextToMac: (String) -> Unit,
+    onSendTextToMac: (String, Boolean) -> Unit,
     onSelectSky: (String) -> Unit,
     onSendTextToSkydive: (String) -> Boolean,
     onSendKey: (String) -> Unit,
@@ -198,6 +202,7 @@ fun LiveCanvasScreen(
         context.getSharedPreferences("visor_v2_ui", android.content.Context.MODE_PRIVATE)
     }
     var handleOffsetY by remember { mutableFloatStateOf(0f) }
+    var handleHeight by remember { mutableIntStateOf(0) }
     var portraitTopWeight by remember {
         mutableFloatStateOf(uiPrefs.getFloat("portrait_top_weight", 0.60f).coerceIn(0.36f, 0.74f))
     }
@@ -328,6 +333,7 @@ fun LiveCanvasScreen(
         label = "zoom_pan_y"
     )
 
+    val showMac = macOpen && !pip
     val isPortraitWorkstation = !pip && !state.isLandscape && state.portraitSplitMode
     val appProfile = remember(state.frontAppBundleId, state.frontAppName) {
         AppShortcutCatalog.resolve(state.frontAppBundleId, state.frontAppName)
@@ -360,7 +366,11 @@ fun LiveCanvasScreen(
 
         Column(modifier = Modifier.fillMaxSize()) {
             Box(
-                modifier = if (isPortraitWorkstation) {
+                modifier = if (showMac) {
+                    Modifier.fillMaxWidth().weight(1f)
+                        .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.statusBars))
+                        .clipToBounds().onSizeChanged { viewportSize = it }
+                } else if (isPortraitWorkstation) {
                     Modifier
                         .fillMaxWidth()
                         .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.statusBars))
@@ -387,7 +397,7 @@ fun LiveCanvasScreen(
                     Modifier.fillMaxWidth().aspectRatio(desktopAspect, matchHeightConstraintsFirst = false)
                 }
                 // Respect fillScreen in BOTH landscape and portrait top viewport so the user can maximize visible size!
-                val fillBoost = if (!pip && state.fillScreen && viewportSize.width > 0 && viewportSize.height > 0) {
+                val fillBoost = if (!pip && !showMac && state.fillScreen && viewportSize.width > 0 && viewportSize.height > 0) {
                     maxOf(viewportAspect / desktopAspect, desktopAspect / viewportAspect).coerceIn(1f, 2.5f)
                 } else {
                     1f
@@ -397,10 +407,10 @@ fun LiveCanvasScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    scaleX = if (pip) 1f else renderZoomScale * fillBoost
-                    scaleY = if (pip) 1f else renderZoomScale * fillBoost
-                    translationX = if (pip) 0f else renderZoomPanX
-                    translationY = if (pip) 0f else renderZoomPanY
+                    scaleX = if (pip || showMac) 1f else renderZoomScale * fillBoost
+                    scaleY = if (pip || showMac) 1f else renderZoomScale * fillBoost
+                    translationX = if (pip || showMac) 0f else renderZoomPanX
+                    translationY = if (pip || showMac) 0f else renderZoomPanY
                 },
             contentAlignment = Alignment.Center
         ) {
@@ -443,7 +453,7 @@ fun LiveCanvasScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(latch, imeDockOpen, viewportSize, viewportPanLocked) {
+                .pointerInput(latch, imeDockOpen, showMac, viewportSize, viewportPanLocked) {
                     val vw = viewportSize.width.coerceAtLeast(1).toFloat()
                     val vh = viewportSize.height.coerceAtLeast(1).toFloat()
 
@@ -464,7 +474,7 @@ fun LiveCanvasScreen(
                         if (imeDockOpen) {
                             var moved = 0f
                             var lastPos = downPos
-                            val startNorm = gestures.screenToDesktopNorm(downPos.x, downPos.y, vw, vh)
+                            val startNorm = gestures.screenToDesktopNorm(downPos.x, downPos.y, vw, vh, fit = showMac)
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val active = ev.changes.filter { it.pressed }
@@ -481,11 +491,9 @@ fun LiveCanvasScreen(
                                     }
                                 }
                             }
-                            onCloseImeDock()
-                            if (moved <= tapSlopPx) {
-                                startNorm?.let { (nx, ny) ->
-                                    gestures.onDirectTap(nx, ny)
-                                }
+                            if (!showMac) onCloseImeDock()
+                            if (moved <= tapSlopPx && startNorm != null) {
+                                gestures.onDirectTap(startNorm.first, startNorm.second)
                                 rippleCenter = downPos
                                 rippleStamp = System.currentTimeMillis()
                                 HybridHaptics.tick(context)
@@ -893,9 +901,9 @@ fun LiveCanvasScreen(
                     videoW = size.width
                     videoH = videoW / desktopAspect
                 }
-                val effScale = if (pip) 1f else renderZoomScale * fillBoost
-                val cx = (size.width / 2f + (state.cursorNormX - 0.5f) * videoW * effScale + renderZoomPanX).coerceIn(0f, size.width)
-                val cy = (size.height / 2f + (state.cursorNormY - 0.5f) * videoH * effScale + renderZoomPanY).coerceIn(0f, size.height)
+                val effScale = if (pip || showMac) 1f else renderZoomScale * fillBoost
+                val cx = (size.width / 2f + (state.cursorNormX - 0.5f) * videoW * effScale + (if (showMac) 0f else renderZoomPanX)).coerceIn(0f, size.width)
+                val cy = (size.height / 2f + (state.cursorNormY - 0.5f) * videoH * effScale + (if (showMac) 0f else renderZoomPanY)).coerceIn(0f, size.height)
                 drawCircle(
                     color = HybridColors.PitchBlack.copy(alpha = 0.65f),
                     radius = 7.dp.toPx(),
@@ -938,7 +946,18 @@ fun LiveCanvasScreen(
             } // end video canvas Box
 
             // Portrait "MacBook-in-Hand" Draggable Divider + Lower Control Deck (drag divider to expand Mac screen up to 74%!)
-            if (isPortraitWorkstation) {
+            if (showMac) {
+                val keyboardMinHeight = if (state.isLandscape) {
+                    216.dp + with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+                } else 0.dp
+                MacKeyboard(
+                    onChord = gestures::onMacChord,
+                    onWake = gestures::wakeScreen,
+                    onSystem = { onOpenImeDock(false) },
+                    onClose = onCloseImeDock,
+                    modifier = Modifier.heightIn(min = keyboardMinHeight).fillMaxHeight(0.5f)
+                )
+            } else if (isPortraitWorkstation) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -989,6 +1008,7 @@ fun LiveCanvasScreen(
                     onSendHotkey = onSendHotkey,
                     onToggleMute = onToggleMute,
                     onOpenImeDock = { onOpenImeDock(false) },
+                    onOpenMac = onOpenMac,
                     onStopSky = onStopSkydiveVoice,
                     onSilentSky = { onOpenImeDock(true) },
                     onStartSkydiveVoice = onStartSkydiveVoice,
@@ -1049,13 +1069,14 @@ fun LiveCanvasScreen(
 
         // 4. Right-edge draggable Obsidian Micro-Handle (shown in Landscape / Fullscreen; hidden in Portrait Workstation)
         if (!isPortraitWorkstation && !imeDockOpen) {
-            val maxDragY = (viewportSize.height * 0.35f).coerceAtLeast(120f)
+            val maxDragY = ((viewportSize.height - handleHeight) / 2f).coerceAtLeast(0f)
             Row(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End))
                     .padding(end = 10.dp)
-                    .offset { IntOffset(0, handleOffsetY.roundToInt()) },
+                    .onSizeChanged { handleHeight = it.height }
+                    .offset { IntOffset(0, handleOffsetY.coerceIn(-maxDragY, maxDragY).roundToInt()) },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1273,6 +1294,12 @@ fun LiveCanvasScreen(
                         )
                     }
 
+                    Box(Modifier.size(30.dp).clip(CircleShape).clickable {
+                        HybridHaptics.tick(context)
+                        onOpenMac()
+                    }, contentAlignment = Alignment.Center) {
+                        MacKeyboardShortcut()
+                    }
                     Box(
                         modifier = Modifier
                             .size(30.dp)
@@ -1296,7 +1323,7 @@ fun LiveCanvasScreen(
         }
 
         // 5. Ultra-slim Floating Keyboard / Skydive Command Bar pinned above soft keyboard
-        AnimatedVisibility(
+        if (!macOpen) AnimatedVisibility(
             visible = imeDockOpen,
             enter = slideInVertically(tween(180)) { it } + fadeIn(tween(150)),
             exit = slideOutVertically(tween(150)) { it } + fadeOut(tween(120)),
@@ -1308,6 +1335,7 @@ fun LiveCanvasScreen(
                 skydiveTarget = imeSkydiveMode,
                 focusTrigger = imeFocusSeq,
                 onToggleTarget = onToggleImeTarget,
+                onOpenMac = onOpenMac,
                 onSendTextToMac = onSendTextToMac,
                 onSendTextToSkydive = onSendTextToSkydive,
                 onSendKey = onSendKey,
@@ -1373,7 +1401,7 @@ fun LiveCanvasScreen(
         // 6.4 Subtle Zoom Control Pill (appears in top-left ONLY when desktop is zoomed > 1.12x)
         // Left segment toggles 1-finger full-2D viewport pan vs default Plan-B (vertical scroll + horizontal pan);
         // right segment resets zoom to 1.0x.
-        val showZoomPill = zoomPill.visible && !state.skydive.isListening && !showGestureGuide
+        val showZoomPill = zoomPill.visible && !showMac && !state.skydive.isListening && !showGestureGuide
         // Remove both hit targets immediately, even while the row is fading out.
         fun Modifier.pillClick(action: () -> Unit) =
             if (showZoomPill) clickable(onClick = action) else this

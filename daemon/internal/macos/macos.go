@@ -335,13 +335,17 @@ func executeGUIActionNow(act protocol.ComputerUseAction) error {
 		return fmt.Errorf("GUI input is implemented for macOS (current: %s)", runtime.GOOS)
 	}
 	t0 := time.Now()
-	disp := getDisplayByIndex(act.Display)
+	// Display discovery can block for three seconds precisely when the display sleeps.
+	disp := protocol.DisplayInfo{Index: act.Display}
+	if !IsKeyboardInput(act.Action) {
+		disp = getDisplayByIndex(act.Display)
+	}
 	px, py := clampNormToDisplayPoint(disp, act.XNorm, act.YNorm)
 
 	err := executeGUIActionInner(act, disp, px, py)
 
 	// Record sanitized breadcrumb for end-to-end diagnostics (never logs raw typed text)
-	shouldLog := act.Action != "move" && act.Action != "mouse_drag"
+	shouldLog := act.Action != "move" && act.Action != "mouse_drag" && (act.Action != "press_key" || err != nil)
 	if shouldLog && act.Action == "scroll" && err == nil {
 		nowMs := time.Now().UnixMilli()
 		prev := lastScrollDiagUnixMs.Load()
@@ -373,9 +377,6 @@ func executeGUIActionNow(act protocol.ComputerUseAction) error {
 		}
 		if act.Action == "type" || act.Action == "type_enter" || act.Action == "replace_input" || act.Action == "replace_input_enter" || act.Action == "click_and_type" || act.Action == "click_and_type_enter" {
 			fields["text_len"] = len([]rune(act.Text))
-		}
-		if len(act.Keys) > 0 {
-			fields["keys"] = strings.Join(act.Keys, "+")
 		}
 		if act.AppName != "" {
 			fields["app"] = act.AppName
@@ -483,10 +484,10 @@ func executeGUIActionInner(act protocol.ComputerUseAction, disp protocol.Display
 		return nativeMouseEvent("scroll", disp.Index, px, py, 0, 0, dy, dx, true)
 
 	case "type":
-		return typeTextMacOS(act.Text)
+		return sendRemoteText(act.Text)
 
 	case "type_enter":
-		if err := typeTextMacOS(act.Text); err != nil {
+		if err := sendRemoteText(act.Text); err != nil {
 			return err
 		}
 		time.Sleep(120 * time.Millisecond)
@@ -521,7 +522,7 @@ func executeGUIActionInner(act protocol.ComputerUseAction, disp protocol.Display
 		time.Sleep(70 * time.Millisecond)
 		_ = pressHotkeyMacOS([]string{"backspace"})
 		time.Sleep(80 * time.Millisecond)
-		if err := typeTextMacOS(act.Text); err != nil {
+		if err := sendRemoteText(act.Text); err != nil {
 			return err
 		}
 		if strings.EqualFold(act.Action, "replace_input_enter") {
@@ -539,7 +540,7 @@ func executeGUIActionInner(act protocol.ComputerUseAction, disp protocol.Display
 			_ = nativeMouseEvent("click", disp.Index, px, py, 0, 0, 0, 0, false)
 			time.Sleep(90 * time.Millisecond)
 		}
-		if err := typeTextMacOS(act.Text); err != nil {
+		if err := sendRemoteText(act.Text); err != nil {
 			return err
 		}
 		if strings.EqualFold(act.Action, "click_and_type_enter") {
@@ -557,6 +558,9 @@ func executeGUIActionInner(act protocol.ComputerUseAction, disp protocol.Display
 			return inputDaemon.send(helper, map[string]any{"action": "skydive", "keys": act.Keys, "text": act.Text})
 		}
 		keys := act.Keys
+		if len(keys) == 0 && len(act.Text) == 1 && act.Text[0] >= ' ' && act.Text[0] <= '~' {
+			keys = []string{act.Text}
+		}
 		if len(keys) == 0 && strings.TrimSpace(act.Text) != "" {
 			for _, part := range strings.Split(act.Text, "+") {
 				if p := strings.TrimSpace(part); p != "" {
@@ -564,7 +568,8 @@ func executeGUIActionInner(act protocol.ComputerUseAction, disp protocol.Display
 				}
 			}
 		}
-		return pressHotkeyMacOS(keys)
+		// press_key represents physical ANSI keys, without application shortcuts.
+		return sendNativeKeyboard(map[string]any{"action": strings.ToLower(strings.TrimSpace(act.Action)), "keys": keys})
 
 	case "mission_control":
 		return triggerMissionControlMacOS("")
@@ -576,7 +581,7 @@ func executeGUIActionInner(act protocol.ComputerUseAction, disp protocol.Display
 		return triggerMissionControlMacOS("2")
 
 	case "wake_screen":
-		return exec.Command("caffeinate", "-u", "-t", "2").Run()
+		return sendNativeKeyboard(map[string]any{"action": "wake_screen"})
 
 	case "lock_screen":
 		return pressHotkeyMacOS([]string{"ctrl", "cmd", "q"})
@@ -727,8 +732,12 @@ func (d *nativeInputDaemon) sendWithMode(helper string, payload map[string]any, 
 	defer d.mu.Unlock()
 
 	for attempt := 0; attempt < 2; attempt++ {
-		if attempt > 0 && payload["action"] == "skydive" {
-			break
+		if attempt > 0 {
+			// An EOF after writing does not tell us how many keys were posted.
+			switch payload["action"] {
+			case "skydive", "hotkey", "press_key", "remote_text", "wake_screen":
+				return fmt.Errorf("native input interrupted; verify screen before retrying")
+			}
 		}
 		if err := d.ensureStartedLocked(helper); err != nil {
 			return err
@@ -918,6 +927,23 @@ $.CGEventPost($.kCGHIDEventTap, ev);
 		return fmt.Errorf("mouse event failed (check macOS Accessibility permission): %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func sendNativeKeyboard(payload map[string]any) error {
+	helper := findNativeInputHelper()
+	if helper == "" {
+		return fmt.Errorf("native keyboard helper unavailable")
+	}
+	return inputDaemon.send(helper, payload)
+}
+
+// The helper checks the live console session before choosing an input method.
+// Never fall back to pbcopy on missing helper, access denial or an unknown result.
+func sendRemoteText(text string) error {
+	if text == "" {
+		return nil
+	}
+	return sendNativeKeyboard(map[string]any{"action": "remote_text", "text": text})
 }
 
 // typeTextMacOS uses pbcopy (with explicit UTF-8 locale so GUI-launched apps never fall back to MacRoman) + Cmd+V

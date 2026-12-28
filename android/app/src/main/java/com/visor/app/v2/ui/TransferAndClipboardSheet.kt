@@ -278,7 +278,7 @@ fun TransferAndClipboardSheet(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("侧边隐形传送门\n跨 App 秒传 · 后台保持连接", Modifier.weight(1f),
+                    Text("侧边隐形传送门\n轻点或左滑预览剪贴板 · 收发图文与文件", Modifier.weight(1f),
                         color = HybridColors.PureWhite, fontSize = 13.sp)
                     Switch(checked = portal, onCheckedChange = { enable ->
                         if (enable && !Settings.canDrawOverlays(context)) {

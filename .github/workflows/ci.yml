@@ -32,7 +32,7 @@ jobs:
       - run: GOTOOLCHAIN=local go test -race ./...
       - run: cargo check --locked && cargo test --locked
         working-directory: mac-client
-      - run: xcrun swiftc -target arm64-apple-macosx14.0 -parse-as-library mac-client/capture/visor-capture.swift -o "$RUNNER_TEMP/visor-capture"
+      - run: xcrun swiftc -target arm64-apple-macosx14.0 -parse-as-library mac-client/capture/visor-capture.swift mac-client/capture/MacKeyboard.swift -o "$RUNNER_TEMP/visor-capture"
   android:
     runs-on: ubuntu-latest
     steps:

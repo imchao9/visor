@@ -48,7 +48,7 @@ echo "==> Building Go visor-daemon (arm64)..."
   -o ./bin/visor-daemon ./daemon/cmd/daemon)
 
 echo "==> Building native Swift H.264/HEVC ScreenCaptureKit + VideoToolbox capturer..."
-xcrun swiftc -target arm64-apple-macosx14.0 -O -parse-as-library "${ROOT_DIR}/mac-client/capture/visor-capture.swift" \
+xcrun swiftc -target arm64-apple-macosx14.0 -O -parse-as-library "${ROOT_DIR}/mac-client/capture/visor-capture.swift" "${ROOT_DIR}/mac-client/capture/MacKeyboard.swift" \
   -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework AudioToolbox -framework AVFoundation -framework CoreAudio \
   -o "${ROOT_DIR}/bin/visor-capture"
 

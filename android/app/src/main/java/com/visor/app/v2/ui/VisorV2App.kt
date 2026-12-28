@@ -72,6 +72,8 @@ import com.visor.app.v2.engine.ConnectionPhase
 import com.visor.app.v2.engine.VisorV2ViewModel
 import kotlinx.coroutines.delay
 
+private enum class KeyboardPanel { Closed, System, Sky, Mac }
+
 /**
  * Visor Root Shell: strictly 3 surfaces total.
  * 1. LaunchConnectScreen (instant Mac card)
@@ -96,10 +98,15 @@ fun VisorV2App(
     var drawerOpen by remember { mutableStateOf(false) }
     var transferSheetOpen by remember { mutableStateOf(false) }
     var transferSheetInitialTab by remember { mutableIntStateOf(0) }
-    var imeDockOpen by remember { mutableStateOf(false) }
-    var imeSkydiveMode by remember { mutableStateOf(false) }
+    var keyboard by remember { mutableStateOf(KeyboardPanel.Closed) }
+    val imeDockOpen = keyboard != KeyboardPanel.Closed
     var imeFocusSeq by remember { mutableLongStateOf(0L) }
     var lastImeDismissedAt by remember { mutableLongStateOf(0L) }
+    fun openKeyboard(panel: KeyboardPanel) {
+        drawerOpen = false
+        keyboard = panel
+        imeFocusSeq++
+    }
     val guidePrefs = remember(context) {
         context.getSharedPreferences("visor_v2_ui", android.content.Context.MODE_PRIVATE)
     }
@@ -170,7 +177,7 @@ fun VisorV2App(
             HybridHaptics.connectSnap(context)
         } else {
             drawerOpen = false
-            imeDockOpen = false
+            keyboard = KeyboardPanel.Closed
         }
     }
 
@@ -179,10 +186,7 @@ fun VisorV2App(
         if (state.macTextFocusedSeq > 0L && isLive && state.autoKeyboard && !state.skydive.isListening) {
             val sinceDismiss = System.currentTimeMillis() - lastImeDismissedAt
             if (state.macTextFocused && !imeDockOpen && sinceDismiss >= 1200L) {
-                drawerOpen = false
-                imeSkydiveMode = false
-                imeDockOpen = true
-                imeFocusSeq += 1L
+                openKeyboard(KeyboardPanel.System)
             }
         }
     }
@@ -229,7 +233,9 @@ fun VisorV2App(
                         gestures = vm.gestures,
                         showGestureGuide = showGestureGuide,
                         imeDockOpen = imeDockOpen,
-                        imeSkydiveMode = imeSkydiveMode,
+                        imeSkydiveMode = keyboard == KeyboardPanel.Sky,
+                        macOpen = keyboard == KeyboardPanel.Mac,
+                        onOpenMac = { openKeyboard(KeyboardPanel.Mac) },
                         imeFocusSeq = imeFocusSeq,
                         onDismissGestureGuide = {
                             showGestureGuide = false
@@ -237,21 +243,20 @@ fun VisorV2App(
                         },
                         onSurfaceChanged = { vm.attachSurface(it) },
                         onOpenDrawer = {
-                            imeDockOpen = false
+                            keyboard = KeyboardPanel.Closed
                             drawerOpen = true
                         },
                         onOpenImeDock = { forSkydive ->
-                            drawerOpen = false
-                            imeSkydiveMode = forSkydive
-                            imeDockOpen = true
-                            imeFocusSeq += 1L
+                            openKeyboard(if (forSkydive) KeyboardPanel.Sky else KeyboardPanel.System)
                         },
                         onCloseImeDock = {
-                            imeDockOpen = false
+                            keyboard = KeyboardPanel.Closed
                             lastImeDismissedAt = System.currentTimeMillis()
                         },
-                        onToggleImeTarget = { imeSkydiveMode = !imeSkydiveMode },
-                        onSendTextToMac = { vm.gestures.onTextInput(it) },
+                        onToggleImeTarget = {
+                            keyboard = if (keyboard == KeyboardPanel.Sky) KeyboardPanel.System else KeyboardPanel.Sky
+                        },
+                        onSendTextToMac = vm.gestures::onTextInput,
                         onSelectSky = vm::selectSky,
                         onSendTextToSkydive = vm::sendSkydiveText,
                         onSendKey = { vm.gestures.onKeyPress(it) },
@@ -295,19 +300,15 @@ fun VisorV2App(
                     onTogglePortraitSplit = { vm.togglePortraitSplitMode() },
                     onSelectDisplayPreset = { vm.setDisplayPreset(it) },
                     onCycleDisplay = { vm.cycleDisplayPreset() },
-                    onOpenKeyboard = {
-                        imeSkydiveMode = false
-                        imeDockOpen = true
-                        imeFocusSeq += 1L
+                    onOpenKeyboard = { openKeyboard(KeyboardPanel.System) },
+                    onOpenMac = { openKeyboard(KeyboardPanel.Mac) },
+                    onWake = {
+                        vm.gestures.wakeScreen()
+                        openKeyboard(KeyboardPanel.Mac)
                     },
                     onTriggerSkydive = { drawerOpen = false; startSkydiveWithPermission() },
                     onSelectSky = vm::selectSky,
-                    onSilentSky = {
-                        drawerOpen = false
-                        imeSkydiveMode = true
-                        imeDockOpen = true
-                        imeFocusSeq++
-                    },
+                    onSilentSky = { openKeyboard(KeyboardPanel.Sky) },
                     onToggleMute = { vm.toggleAudioMute() },
                     onDisconnect = { vm.disconnect() },
                     onShowGuide = { showGestureGuide = true },
@@ -322,7 +323,7 @@ fun VisorV2App(
                     onUploadDiagnostics = { vm.uploadDiagnosticSnapshot() },
                     onOpenTransferClipboard = { tab ->
                         drawerOpen = false
-                        imeDockOpen = false
+                        keyboard = KeyboardPanel.Closed
                         transferSheetInitialTab = tab
                         transferSheetOpen = true
                     },

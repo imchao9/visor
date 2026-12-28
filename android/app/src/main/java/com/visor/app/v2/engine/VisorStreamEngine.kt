@@ -65,6 +65,7 @@ internal class VisorStreamEngine(
     private val onStats: (TelemetryState) -> Unit,
     onVoice: (SkydiveVoiceState) -> Unit,
     private val onSky: (String) -> Unit,
+    private val onKeyboardError: (String) -> Unit = {},
     private val onTextFocus: (Boolean) -> Unit = {},
     private val onCurtain: (Boolean) -> Unit = {},
     private val onFrontApp: (String, String) -> Unit = { _, _ -> },
@@ -101,6 +102,9 @@ internal class VisorStreamEngine(
             isDaemon = true
         }
     }
+    private val keyboardTx = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "VisorKeyboardTx").apply { isDaemon = true }
+    }
     @Volatile private var activeUdpSocket: DatagramSocket? = null
     @Volatile private var activeRelayWs: WebSocket? = null
     @Volatile private var activeRelayToken: String = ""
@@ -121,6 +125,7 @@ internal class VisorStreamEngine(
     @Volatile private var opus: OpusStereo? = null
     private var decodeFailures = 0
     private val pending = InputRetries()
+    private val keyboard = KeyboardDelivery()
     @Volatile private var currentRoute = "LAN"
     @Volatile private var pendingMode: StreamMode? = null
     @Volatile private var closed = false
@@ -203,31 +208,46 @@ internal class VisorStreamEngine(
 
     fun input(action: ComputerUseActionDto) {
         if (closed) return
+        val ordered = action.action in keyboardActions
+        val generation = keyboard.generation
         val udpSock = activeUdpSocket
         val relayWs = activeRelayWs
-        if (ack != null && (udpSock != null || relayWs != null)) {
+        val negotiated = ack
+        if (negotiated != null && (udpSock != null || relayWs != null)) {
+            val tx = if (ordered) keyboardTx else inputTx
             runCatching {
-                inputTx.execute {
-                    if (closed) return@execute
+                tx.execute {
+                    if (closed || (ordered && generation != keyboard.generation)) return@execute
+                    fun fail() {
+                        if (ordered && keyboard.reset(generation) && !closed) onKeyboardError(keyboardError)
+                    }
                     val seq = sequence.incrementAndGet()
                     val stamped = action.copy(seq = seq)
                     if (udpSock != null) {
-                        val reliable = ack?.inAck == true && action.action !in continuous
+                        val reliable = negotiated.inAck && action.action !in continuous
                         val data = "INPUT $token ${gson.toJson(stamped)}".toByteArray()
-                        if (data.size <= 8192) {
-                            runCatching { udpSock.sendBytes(data) }
-                            if (reliable) {
-                                synchronized(pending) { pending.track(seq, data, now()) }
+                        if (data.size > 8192) return@execute fail()
+                        if (ordered && reliable) {
+                            keyboard.deliver(seq, generation, onTimeout = {
+                                if (!closed) onKeyboardError("网络抖动导致按键确认超时，已暂停后续输入，请核对密码框")
+                            }) {
+                                if (!closed && activeUdpSocket === udpSock) runCatching { udpSock.sendBytes(data) }
                             }
+                        } else {
+                            if (reliable) synchronized(pending) { pending.track(seq, data, now()) }
+                            runCatching { udpSock.sendBytes(data) }.onFailure { fail() }
                         }
                     } else if (relayWs != null) {
                         val line = "INPUT $activeRelayToken ${gson.toJson(stamped)}"
-                        if (line.length <= 8192) {
-                            runCatching { relayWs.send(line) }
-                        }
+                        if (line.length > 8192 || !runCatching { relayWs.send(line) }.getOrDefault(false)) fail()
                     }
                 }
             }
+            return
+        }
+        // Never replay a password from the unnegotiated pointer backlog on a new route.
+        if (ordered) {
+            if (!closed) onKeyboardError("远程连接未就绪，请核对密码框后重新输入")
             return
         }
         if (inputs.remainingCapacity() < 16 && action.action in continuous) return
@@ -244,6 +264,8 @@ internal class VisorStreamEngine(
         activeUdpSocket = null
         activeRelayWs = null
         voice.stopListening()
+        keyboard.reset()
+        keyboardTx.shutdownNow()
         runCatching { inputTx.shutdownNow() }
     }
 
@@ -446,6 +468,7 @@ internal class VisorStreamEngine(
                         }
                     } finally {
                         activeUdpSocket = null
+                        keyboard.reset()
                         voice.stopListening()
                         if (socket.isConnected) runCatching {
                             flushControls(socket, now())
@@ -469,6 +492,8 @@ internal class VisorStreamEngine(
             closed = true
             activeUdpSocket = null
             activeRelayWs = null
+            keyboard.reset()
+            keyboardTx.shutdownNow()
             runCatching { inputTx.shutdownNow() }
             voice.stopListening()
             opus?.close()
@@ -531,6 +556,7 @@ internal class VisorStreamEngine(
                         awaitingVideoSince = time
                     }
                     line.startsWith("RATE ") -> hostRate(line)
+                    line == "KEYBOARD_ERROR" -> { keyboard.reset(); onKeyboardError(keyboardError) }
                     line.startsWith("INACK ") -> line.substringAfter(' ').toLongOrNull()?.let { synchronized(pending) { pending.acknowledge(it) } }
                     line.startsWith("PONG") && pingAt >= 0 -> StreamProtocol.pongRtt(line, time, pingAt)?.let { rtt ->
                         if (adaptation.badRtt(rtt)) pressure.set(true)
@@ -742,6 +768,7 @@ internal class VisorStreamEngine(
             }
         } finally {
             activeRelayWs = null
+            keyboard.reset()
             runCatching { ws.close(1000, "bye") }
             client.dispatcher.executorService.shutdown()
             client.connectionPool.evictAll()
@@ -873,7 +900,11 @@ internal class VisorStreamEngine(
                     line == "CURTAIN 1" || line == "CURTAIN 0" -> onCurtain(line.endsWith("1"))
                     line.startsWith("ACK ") -> StreamProtocol.parseAck(line)?.let { negotiated(it) }
                     line.startsWith("RATE ") -> hostRate(line)
-                    line.startsWith("INACK ") -> line.substringAfter(' ').toLongOrNull()?.let { synchronized(pending) { pending.acknowledge(it) } }
+                    line == "KEYBOARD_ERROR" -> { keyboard.reset(); onKeyboardError(keyboardError) }
+                    line.startsWith("INACK ") -> line.substringAfter(' ').toLongOrNull()?.let {
+                        keyboard.acknowledge(it)
+                        synchronized(pending) { pending.acknowledge(it) }
+                    }
                     line.startsWith("PONG") && pingAt >= 0 -> StreamProtocol.pongRtt(line, time, pingAt)?.let { rtt ->
                         if (adaptation.badRtt(rtt)) pressure.set(true)
                         if (lastRttMs >= 0) {
@@ -1027,6 +1058,54 @@ internal class BitrateController {
         if (nowMs < nextRise) return current
         nextRise = nowMs + 400
         return minOf(ceiling, current + maxOf(500, current / 10))
+    }
+}
+
+private val keyboardActions = setOf("wake_screen", "hotkey", "press_key", "type", "type_enter")
+
+private const val keyboardError = "按键未确认，请检查 Mac 画面和辅助功能权限"
+
+// Only keyboardTx waits. The UDP reader acknowledges receipt before Mac execution.
+// Invalidate already queued keys on timeout so a partial entry is not submitted.
+internal class KeyboardDelivery {
+    private data class Flight(val seq: Long, val received: CountDownLatch = CountDownLatch(1))
+    @Volatile private var current: Flight? = null
+    @Volatile var generation = 0L
+        private set
+
+    fun acknowledge(seq: Long) {
+        current?.takeIf { it.seq == seq }?.received?.countDown()
+    }
+
+    @Synchronized fun reset(expected: Long? = null): Boolean {
+        if (expected != null && generation != expected) return false
+        generation++
+        current?.received?.countDown()
+        current = null
+        return true
+    }
+
+    fun deliver(seq: Long, ticket: Long = generation, onTimeout: () -> Unit = {}, send: () -> Unit): Boolean {
+        val packet = Flight(seq)
+        synchronized(this) {
+            if (ticket != generation) return false
+            current = packet
+        }
+        try {
+            for (delay in longArrayOf(75, 125, 250, 650)) {
+                if (ticket != generation) return false
+                send()
+                if (packet.received.await(delay, TimeUnit.MILLISECONDS)) return ticket == generation
+            }
+            if (reset(ticket)) onTimeout()
+            return false
+        } catch (_: InterruptedException) {
+            reset(ticket)
+            Thread.currentThread().interrupt()
+            return false
+        } finally {
+            synchronized(this) { if (current === packet) current = null }
+        }
     }
 }
 

@@ -715,6 +715,9 @@ func (s *UDPServer) readLoop(ctx context.Context) {
 				actionName := act.Action
 				macos.EnqueueGUIAction(act, func(err error) {
 					s.logInputErrorThrottled(actionName, err)
+					if macos.IsKeyboardInput(actionName) {
+						s.writeSecure([]byte("KEYBOARD_ERROR"), peer)
+					}
 					s.mu.Lock()
 					cb := s.onInputErr
 					s.mu.Unlock()

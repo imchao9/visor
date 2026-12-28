@@ -12,16 +12,8 @@ import (
 )
 
 func TestRelaySessionEarlyBufferAndKeyframeEviction(t *testing.T) {
-	viewer := &relayPeer{
-		ctrlCh:  make(chan relayFrame, relayCtrlQueueCap),
-		videoCh: make(chan relayFrame, relayVideoQueueCap),
-		done:    make(chan struct{}),
-	}
-	host := &relayPeer{
-		ctrlCh:  make(chan relayFrame, relayCtrlQueueCap),
-		videoCh: make(chan relayFrame, relayVideoQueueCap),
-		done:    make(chan struct{}),
-	}
+	viewer := newRelayPeer(nil)
+	host := newRelayPeer(nil)
 	sess := &relaySession{
 		id:     "sess-1",
 		nodeID: "node-1",
@@ -83,16 +75,16 @@ func TestRelaySessionEarlyBufferAndKeyframeEviction(t *testing.T) {
 		t.Fatal("chain did not resume")
 	}
 
-	// Audio frames must route to ctrlCh, never blocked by videoCh
+	// Audio frames cannot consume capacity reserved for control.
 	aFrame := []byte{relayMsgTypeAudio, 0, 0, 0, 1, 0x11, 0x22}
 	sess.forwardHostToViewer(websocket.BinaryMessage, aFrame)
 	select {
-	case audio := <-viewer.ctrlCh:
+	case audio := <-viewer.audioCh:
 		if audio.data[0] != relayMsgTypeAudio {
-			t.Fatalf("expected audio frame on ctrlCh")
+			t.Fatalf("expected audio frame on audioCh")
 		}
 	default:
-		t.Fatal("expected audio frame delivered immediately to ctrlCh")
+		t.Fatal("expected audio frame delivered immediately to audioCh")
 	}
 }
 
@@ -138,5 +130,29 @@ func TestRelayLargeIDRAndSlowFeedback(t *testing.T) {
 	sess.slow()
 	if len(host.ctrlCh) != 1 || string((<-host.ctrlCh).data) != "SLOW relay" {
 		t.Fatal("slow feedback debounce")
+	}
+}
+
+func TestRelayAudioCannotDisplaceControls(t *testing.T) {
+	viewer, host := newRelayPeer(nil), newRelayPeer(nil)
+	sess := &relaySession{viewer: viewer}
+	mic := []byte{relayMsgTypeMic, 1}
+	for i := 0; i < 200; i++ {
+		sess.forwardViewerToHost(websocket.BinaryMessage, mic)
+	}
+	sess.forwardViewerToHost(websocket.TextMessage, []byte("HELLO"))
+	if !sess.attachHost(host) || len(host.ctrlCh) != 1 || string((<-host.ctrlCh).data) != "HELLO" {
+		t.Fatal("lost early HELLO")
+	}
+	for i := 0; i < 200; i++ {
+		sess.forwardHostToViewer(websocket.BinaryMessage, []byte{relayMsgTypeAudio, 1})
+		sess.forwardViewerToHost(websocket.BinaryMessage, mic)
+	}
+	sess.forwardViewerToHost(websocket.TextMessage, []byte("INPUT"))
+	sess.forwardHostToViewer(websocket.TextMessage, []byte("INACK 42"))
+	sess.forwardHostToViewer(websocket.TextMessage, []byte("KEYBOARD_ERROR"))
+	if len(host.ctrlCh) != 1 || len(viewer.ctrlCh) != 2 || string((<-host.ctrlCh).data) != "INPUT" ||
+		string((<-viewer.ctrlCh).data) != "INACK 42" || string((<-viewer.ctrlCh).data) != "KEYBOARD_ERROR" {
+		t.Fatal("audio or mic displaced text controls")
 	}
 }

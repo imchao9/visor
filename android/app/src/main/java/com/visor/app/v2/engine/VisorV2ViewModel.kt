@@ -2,6 +2,10 @@ package com.visor.app.v2.engine
 
 import android.app.Application
 import com.visor.app.EdgePortal
+import com.visor.app.PortalInbox
+import com.visor.app.ShelfItem
+import com.visor.app.preparePortalImage
+import com.visor.app.recentShelf
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -33,6 +37,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -497,6 +503,7 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
                 }
             } },
             onVoice = { voice -> publish { mutable.update { it.copy(skydive = voice) } } },
+            onKeyboardError = { message -> publish { notifyUser(message) } },
             onTextFocus = { focused ->
                 publish {
                     mutable.update {
@@ -1051,36 +1058,45 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
         updateScreenshots(state.value.transferClipboard.screenshots)
     }
 
-    internal data class ShelfItem(val time: Long, val label: String, val text: String?,
-        val clip: ClipboardItemDto? = null, val file: TransferItemDto? = null)
+    private var portalInbox = PortalInbox()
+    internal val portalIncoming = MutableSharedFlow<ShelfItem>(replay = 0, extraBufferCapacity = 16)
+    internal val portalRevision = MutableStateFlow(0L)
+    internal val portalConnected = MutableStateFlow(false)
+    internal val portalNode = MutableStateFlow<Pair<String, Boolean>?>(null)
 
-    internal suspend fun shelfItems(): List<ShelfItem> {
+    private fun portalEvent(item: ShelfItem?, live: Boolean) {
+        if (item != null && portalInbox.accept(item, live) != null && portalConnected.value) {
+            portalIncoming.tryEmit(item)
+        }
+    }
+
+    internal suspend fun shelfItems(): List<ShelfItem> = coroutineScope {
         val session = api
         val node = targetId()
-        val history = session.getClipboardHistory(30)
+        val history = async { session.getClipboardHistory(50) }
         val transfers = session.listTransfers(node)
-        check(history.isSuccess || transfers.isSuccess)
-        val clips = history.getOrNull()?.items.orEmpty().filter {
-            it.sourceDevice != "android" && (node.isBlank() || it.sourceNodeId.isBlank() || it.sourceNodeId == node)
-        }.map {
-            ShelfItem(it.createdAt, if (it.kind == "image") "Mac 图片" else it.text,
-                it.text.takeIf { _ -> it.kind == "text" }, clip = it)
-        }
-        val files = transfers.getOrNull()?.items.orEmpty().filter {
-            it.direction == "mac_to_phone" && (node.isBlank() || node == it.nodeId)
-        }.map { ShelfItem(it.createdAt, it.filename, null, file = it) }
+        val clips = history.await()
         check(session === api && node == targetId())
-        return (clips + files).sortedByDescending { it.time }.take(3)
+        check(clips.isSuccess || transfers.isSuccess)
+        val items = withContext(Dispatchers.Default) {
+            recentShelf(clips.getOrNull()?.items.orEmpty().mapNotNull { ShelfItem.from(it, node) } +
+                transfers.getOrNull()?.items.orEmpty().mapNotNull { ShelfItem.from(it, node) })
+        }
+        check(session === api && node == targetId())
+        items.forEach { portalInbox.accept(it, realtime = false) }
+        items
     }
 
     private suspend fun prepareClip(item: ClipboardItemDto): File {
         val session = api
         return withContext(Dispatchers.IO) {
-            val image = historyContent(session, item) as LocalClipboardContent.Image
+            val file = preparePortalImage(File(application.cacheDir, "clipboard"), item) {
+                val image = historyContent(session, item) as LocalClipboardContent.Image
+                check(session === api)
+                image.bytes
+            }
             check(session === api)
-            val dir = File(application.cacheDir, "clipboard").apply { mkdirs() }
-            val ext = when (image.mimeType) { "image/jpeg" -> "jpg"; "image/webp" -> "webp"; else -> "png" }
-            File(dir, "mac-${ClipboardSyncHelper.sha256Hex(image.bytes)}.$ext").apply { writeBytes(image.bytes) }
+            file
         }
     }
 
@@ -1114,8 +1130,12 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
             runCatching { URI(session.currentBaseUrl()).host }.getOrNull().isNullOrBlank()) return
         events = session
         session.connectWebSocket({ connected ->
-            if (connected) viewModelScope.launch {
-                if (session === api) {
+            viewModelScope.launch {
+                if (session !== api) return@launch
+                portalConnected.value = connected
+                portalNode.value = null
+                if (connected) {
+                    portalRevision.value++
                     catchUp()
                     if (panelJob != null) { refreshTransfers(); refreshClipboardHistory() }
                 }
@@ -1124,7 +1144,12 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
             viewModelScope.launch {
                 if (session !== api) return@launch
                 when (event.type) {
+                    "event.node_updated" -> if (event.nodeId == targetId()) {
+                        val status = runCatching { event.payload?.asJsonObject?.get("status")?.asString }.getOrNull()
+                        if (!status.isNullOrBlank()) portalNode.value = event.nodeId to (status != "offline")
+                    }
                     "event.clipboard_updated", "event.clipboard_cleared" -> {
+                        portalRevision.value++
                         revision++
                         incoming?.cancel()
                         if (panelJob != null) refreshClipboardHistory()
@@ -1134,12 +1159,16 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
                         }
                     }
                     "event.transfer_created", "event.transfer_deleted" -> {
+                        portalRevision.value++
                         if (panelJob != null) refreshTransfers()
                         val file = runCatching { Gson().fromJson(event.payload, TransferItemDto::class.java) }.getOrNull()
+                        if (event.type == "event.transfer_created" && file != null) {
+                            if (file.direction == "phone_to_mac") portalInbox.phoneWrite(file.sha256, file.createdAt)
+                            portalEvent(ShelfItem.from(file, targetId()), true)
+                        }
                         if (event.type == "event.transfer_created" && file?.direction == "mac_to_phone" &&
                             file.id != lastFile && (targetId().isBlank() || file.nodeId == targetId())) {
                             lastFile = file.id
-                            EdgePortal.pulse.value++
                             if (file.mimeType.startsWith("image/") && uiPrefs.getBoolean("mac_gallery", false))
                                 downloadAndSaveTransfer(file)
                             announce(null)
@@ -1165,10 +1194,11 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
     }.getOrDefault(0L)
 
     private fun receive(item: ClipboardItemDto, live: Boolean) {
+        if (item.sourceDevice == "android") portalInbox.phoneWrite(item.sha256, item.createdAt)
+        portalEvent(ShelfItem.from(item, targetId()), live)
         if (item.sourceDevice == "android" || item.id.isBlank() ||
             (targetId().isNotBlank() && item.sourceNodeId.isNotBlank() && targetId() != item.sourceNodeId)) return
         if (live) {
-            EdgePortal.pulse.value++
             if (item.kind == "image" && uiPrefs.getBoolean("mac_gallery", false) &&
                 uiPrefs.getString("gallery_last", "") != item.id) {
                 uiPrefs.edit().putString("gallery_last", item.id).apply()
@@ -1211,6 +1241,10 @@ class VisorV2ViewModel(private val application: Application) : AndroidViewModel(
         api.disconnectWebSocket()
         incoming?.cancel()
         api = client()
+        portalConnected.value = false
+        portalNode.value = null
+        portalInbox = PortalInbox()
+        portalRevision.value++
         listen()
         updateScreenshots(state.value.transferClipboard.screenshots)
         repository = TransferRepository(application, api.rawOkHttpClient())

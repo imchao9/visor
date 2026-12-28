@@ -214,3 +214,12 @@ func (q *InputQueue) enqueueInternal(act protocol.ComputerUseAction, done chan e
 	q.cond.Signal()
 	return true
 }
+
+// IsKeyboardInput identifies actions that need no display coordinates.
+func IsKeyboardInput(action string) bool {
+	switch action {
+	case "hotkey", "press_key", "type", "type_enter", "wake_screen":
+		return true
+	}
+	return false
+}

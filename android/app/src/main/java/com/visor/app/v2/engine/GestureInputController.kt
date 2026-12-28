@@ -167,16 +167,18 @@ class GestureInputController(
         touchX: Float,
         touchY: Float,
         viewW: Float,
-        viewH: Float
+        viewH: Float,
+        fit: Boolean = false
     ): Pair<Float, Float>? {
         if (viewW <= 0f || viewH <= 0f) return null
-        val s = state.value
+        val s = if (fit) state.value.copy(fillScreen = false, zoomScale = 1f, zoomPanX = 0f, zoomPanY = 0f) else state.value
         val (videoW, videoH) = baseVideoSize(s, viewW, viewH)
         val scale = s.zoomScale.coerceAtLeast(1f)
         val unzoomedX = (touchX - viewW / 2f - s.zoomPanX) / scale + viewW / 2f
         val unzoomedY = (touchY - viewH / 2f - s.zoomPanY) / scale + viewH / 2f
         val left = (viewW - videoW) / 2f
         val top = (viewH - videoH) / 2f
+        if (fit && (unzoomedX !in left..left + videoW || unzoomedY !in top..top + videoH)) return null
         val nx = ((unzoomedX - left) / videoW).coerceIn(0f, 1f)
         val ny = ((unzoomedY - top) / videoH).coerceIn(0f, 1f)
         return nx to ny
@@ -436,18 +438,25 @@ class GestureInputController(
         }
     }
 
-    fun onTextInput(text: String) {
+    fun onTextInput(text: String, enter: Boolean = false) {
         // Bound even worst-case Gson escapes and never split a UTF-16 surrogate pair.
         var start = 0
         while (start < text.length) {
             var end = minOf(text.length, start + 1024)
             if (end < text.length && text[end - 1].isHighSurrogate()) end--
-            send(ComputerUseActionDto("type", text = text.substring(start, end)))
+            val action = if (enter && end == text.length) "type_enter" else "type"
+            send(ComputerUseActionDto(action, text = text.substring(start, end)))
             start = end
         }
     }
 
-    fun onKeyPress(key: String) = onHotkey(key)
+    fun wakeScreen() = send(ComputerUseActionDto("wake_screen"))
+
+    fun onMacChord(keys: List<String>) = send(ComputerUseActionDto("press_key", keys = keys))
+
+    fun onKeyPress(key: String) {
+        if (key.length == 1) onMacChord(listOf(key)) else onHotkey(key)
+    }
 
     fun onHotkey(combo: String) {
         val keys = combo.split('+').map { it.trim().lowercase() }.filter { it.isNotEmpty() }

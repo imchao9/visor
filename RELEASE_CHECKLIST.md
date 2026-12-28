@@ -17,3 +17,7 @@
 - [ ] DEF-126/127/132 Run ImaAdpcmCodecTest and AdaptiveAudioBufferTest. Verify stereo playback with implicit PCM16, legacy IMA fallback and a lost UDP acknowledgment.
 - [ ] DEF-129/133 Test relay reconnection and curtain receipts without a callback. Check the new session stays active.
 - [ ] DEF-130 Run scripts/test-capture-media.sh on macOS. Check stereo Opus and a single sharp frame after 250 ms of inactivity.
+- [ ] DEF-134 Run TestNativeMacKeyboard and MacKeyboardTest. Check screen wake and the first key over LAN and relay. Exercise all 78 keys, shifted characters, repeat cancellation, rotation, IME switching and video hit testing. Confirm secure input never reaches clipboard or diagnostics.
+- [ ] DEF-135 Run PortalShelfTest and EdgePortalTest. Tap and swipe to preview. Verify focus release within 180 ms, snapshot delivery, six recent items, explicit link opening, thumbnails, drag grants and return to full screen. Check that new arrivals dismiss after 2.5 s, touch pauses dismissal and history or mirrored writes stay silent.
+- [ ] DEF-135 Exercise cancelled refresh, focus loss, network retries, a connection gap after upload, drag during reordering, image cache replacement, sensitive clipboard and a narrow display.
+- [ ] DEF-136 Run TestNativeMacKeyboard/Modifiers. Check Mission Control on Ctrl+Up and make sure Ctrl+Shift+Up keeps its extra modifier.

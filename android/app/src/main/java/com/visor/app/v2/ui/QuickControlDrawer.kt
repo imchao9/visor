@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Smartphone
@@ -83,6 +84,8 @@ fun QuickControlDrawer(
     onSelectDisplayPreset: (DisplayPreset) -> Unit,
     onCycleDisplay: () -> Unit,
     onOpenKeyboard: () -> Unit,
+    onOpenMac: () -> Unit,
+    onWake: () -> Unit,
     onSelectSky: (String) -> Unit,
     onSilentSky: () -> Unit,
     onTriggerSkydive: () -> Unit,
@@ -134,6 +137,20 @@ fun QuickControlDrawer(
                 .padding(horizontal = 20.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                DrawerActionTile(Icons.Rounded.Keyboard, "Mac 全键盘", true, Modifier.weight(1f)) {
+                    HybridHaptics.tick(context)
+                    onOpenMac()
+                }
+                DrawerActionTile(Icons.Rounded.LockOpen, "唤醒锁屏", true, Modifier.weight(1f)) {
+                    HybridHaptics.tick(context)
+                    onWake()
+                }
+                DrawerActionTile(Icons.Rounded.Smartphone, "系统输入法", false, Modifier.weight(1f)) {
+                    HybridHaptics.tick(context)
+                    onOpenKeyboard()
+                }
+            }
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
                 .background(HybridColors.ObsidianSurface).padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {

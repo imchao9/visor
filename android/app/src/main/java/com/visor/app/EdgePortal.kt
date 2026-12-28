@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
@@ -13,17 +14,26 @@ import com.visor.app.v2.engine.VisorV2ViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.lang.ref.WeakReference
 
-internal enum class PortalMode { HIDDEN, BAR, DROP, SHELF }
+internal enum class PortalMode { HIDDEN, BAR, DROP, SHELF, TOAST }
 
-internal fun portalOverlayFlags(): Int =
-    android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-        android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-        android.view.WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+/**
+ * Overlay window flags for EdgePortalService.
+ * Strictly NEVER sets the secure-surface overlay flag so system-wide
+ * screenshots remain functional across all apps while the portal is active.
+ */
+internal fun portalOverlayFlags(focusable: Boolean = false): Int {
+    val flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+    // Temporary clipboard focus must never make the overlay the IME target.
+    return flags or if (focusable) WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+        else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+}
 
-internal fun portalMode(landscape: Boolean, live: Boolean, dragging: Boolean, shelf: Boolean) = when {
-    landscape || live -> PortalMode.HIDDEN
+internal fun portalMode(landscape: Boolean, foregroundLive: Boolean, dragging: Boolean, shelf: Boolean, toast: Boolean = false) = when {
+    landscape || foregroundLive -> PortalMode.HIDDEN
     dragging -> PortalMode.DROP
     shelf -> PortalMode.SHELF
+    toast -> PortalMode.TOAST
     else -> PortalMode.BAR
 }
 
@@ -37,7 +47,6 @@ internal object EdgePortal : ViewModelStoreOwner {
     var activity = WeakReference<MainActivity>(null)
     var service = false
     val foreground = MutableStateFlow(false)
-    val pulse = MutableStateFlow(0L)
     fun session(app: Application) =
         ViewModelProvider(this, ViewModelProvider.AndroidViewModelFactory.getInstance(app))[VisorV2ViewModel::class.java]
 

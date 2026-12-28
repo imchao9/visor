@@ -137,6 +137,7 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 		log.Printf("[relay] connected to cloud 4K relay session=%s", sessionID)
 
 		ctrlCh := make(chan relayOutMsg, 64)
+		audioCh := make(chan relayOutMsg, 16)
 		videoCh := make(chan relayOutMsg, 4)
 		var video relayVideoQueue
 		done := make(chan struct{})
@@ -150,14 +151,13 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 		defer closeDone()
 		defer context.AfterFunc(relayCtx, closeDone)()
 
-		sendCtrl := func(msgType int, data []byte) {
+		sendCtrl := func(data []byte) {
 			select {
-			case ctrlCh <- relayOutMsg{msgType: msgType, data: data}:
+			case ctrlCh <- relayOutMsg{msgType: websocket.TextMessage, data: data}:
 			case <-done:
-			default:
 			}
 		}
-		// Dedicated writer prioritizing control/audio over video frames.
+		// Drain pending text control before accepting audio or video.
 		go func() {
 			ticker := time.NewTicker(20 * time.Second)
 			defer func() {
@@ -180,6 +180,11 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 				case <-done:
 					return
 				case m := <-ctrlCh:
+					_ = conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+					if err := conn.WriteMessage(m.msgType, m.data); err != nil {
+						return
+					}
+				case m := <-audioCh:
 					_ = conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
 					if err := conn.WriteMessage(m.msgType, m.data); err != nil {
 						return
@@ -253,7 +258,7 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 			capMu.Lock()
 			pipe := newCapturePipe(func(line string) {
 				if cCtx.Err() == nil {
-					sendCtrl(websocket.TextMessage, []byte(line))
+					sendCtrl([]byte(line))
 				}
 			})
 			curtain = pipe
@@ -311,7 +316,7 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 				s.mu.Unlock()
 
 				ack := helloAck(d, w, h, opts, micReady, vd)
-				sendCtrl(websocket.TextMessage, []byte(ack))
+				sendCtrl([]byte(ack))
 			}
 
 			onApp := func(bundleID, appName string) {
@@ -324,7 +329,7 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 					s.frontApp = appName
 					s.publishHostStateLocked(false)
 					s.mu.Unlock()
-					sendCtrl(websocket.TextMessage, []byte("APP "+bundleID+"|"+appName))
+					sendCtrl([]byte("APP " + bundleID + "|" + appName))
 				}
 			}
 
@@ -346,7 +351,10 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 						if flags&0x80 != 0 {
 							if opts.validAudio(flags, au) {
 								audioSeq++
-								sendCtrl(websocket.BinaryMessage, captureAudioPacket(flags, audioSeq, au, true))
+								select {
+								case audioCh <- relayOutMsg{msgType: websocket.BinaryMessage, data: captureAudioPacket(flags, audioSeq, au, true)}:
+								default: // Drop stale audio under pressure, never text control.
+								}
 							}
 							return true
 						}
@@ -370,9 +378,9 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 		macos.SetTextFocusHandler(func(focused bool) {
 			if relayCtx.Err() == nil {
 				if focused {
-					sendCtrl(websocket.TextMessage, []byte("FOCUS TEXT"))
+					sendCtrl([]byte("FOCUS TEXT"))
 				} else {
-					sendCtrl(websocket.TextMessage, []byte("FOCUS NONE"))
+					sendCtrl([]byte("FOCUS NONE"))
 				}
 			}
 			// Preserve LAN UDP text focus behavior when LAN peer is active
@@ -426,7 +434,7 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 				}
 			case "PING":
 				curtain.send("?")
-				sendCtrl(websocket.TextMessage, []byte(pong(fields)))
+				sendCtrl([]byte(pong(fields)))
 
 			case "SLOW":
 				curtain.signal(true)
@@ -479,7 +487,7 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 					if json.Unmarshal([]byte(fields[2]), &act) == nil {
 						curtain.signal(false)
 						if isDiscreteUDPAction(act.Action) && act.Seq > 0 {
-							sendCtrl(websocket.TextMessage, []byte(fmt.Sprintf("INACK %d", act.Seq)))
+							sendCtrl([]byte(fmt.Sprintf("INACK %d", act.Seq)))
 						}
 						capMu.Lock()
 						d := wireDisplay
@@ -490,13 +498,16 @@ func (s *UDPServer) StartCloudRelay(parentCtx context.Context, serverURL, nodeTo
 						actionName := act.Action
 						macos.EnqueueGUIAction(act, func(err error) {
 							s.logInputErrorThrottled(actionName, err)
+							if macos.IsKeyboardInput(actionName) {
+								sendCtrl([]byte("KEYBOARD_ERROR"))
+							}
 						})
 					}
 				}
 
 			case "SKYDIVE":
 				if len(fields) == 3 {
-					s.handleSky(fields[2], func(line string) { sendCtrl(websocket.TextMessage, []byte(line)) }, func(start bool, done func(bool)) {
+					s.handleSky(fields[2], func(line string) { sendCtrl([]byte(line)) }, func(start bool, done func(bool)) {
 						capMu.Lock()
 						defer capMu.Unlock()
 						if micCancel != nil {

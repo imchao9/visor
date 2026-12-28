@@ -80,7 +80,7 @@ import kotlin.math.hypot
  *   - Right-edge 16% one-handed inertial scroll strip (single-thumb silky scrolling + fling coast!)
  *   - Leica 3-step optical zoom capsule (1.0x / 1.8x / 2.5x) + ◀ ● ▶ split-pane jump + gimbal cursor-follow
  *   - Thumb-zone inline Copy / Paste / Select-All bar right after text selection
- * - Single clean 5-icon thumb dock: [✕ Close/Quit] [⊞ All Windows] [⌘ App Actions] [⌨ Keyboard] [🔴 Skydive].
+ * - Single clean 6-icon thumb dock: [✕ Close/Quit] [⊞ All Windows] [⌘ App Actions] [⌨ Keyboard] [Mac] [🔴 Skydive].
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -100,6 +100,7 @@ internal fun PortraitWorkstationPane(
     onSendHotkey: (String) -> Unit,
     onToggleMute: () -> Unit,
     onOpenImeDock: () -> Unit,
+    onOpenMac: () -> Unit,
     onSilentSky: () -> Unit,
     onStopSky: () -> Unit,
     onStartSkydiveVoice: () -> Unit,
@@ -540,7 +541,7 @@ internal fun PortraitWorkstationPane(
                 }
             }
 
-            // 2. Ultra-clean 5-Icon Thumb Dock: [✕ Close/Quit] [⊞ All Windows] [⌘ App Shortcuts] [⌨ Keyboard] [🔴 Skydive]
+            // 2. Ultra-clean 6-Icon Thumb Dock: [✕ Close/Quit] [⊞ All Windows] [⌘ App Shortcuts] [⌨ Keyboard] [Mac] [🔴 Skydive]
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -610,6 +611,18 @@ internal fun PortraitWorkstationPane(
                 }
 
                 DockIconButton(
+                    modifier = Modifier.weight(1f),
+                    accent = false,
+                    onClick = {
+                        HybridHaptics.tick(context)
+                        shortcutSheetOpen = false
+                        onOpenMac()
+                    }
+                ) {
+                    MacKeyboardShortcut()
+                }
+
+                DockIconButton(
                     modifier = Modifier.weight(1.15f),
                     accent = true,
                     onLongClick = {
@@ -631,7 +644,7 @@ internal fun PortraitWorkstationPane(
             }
         }
 
-        // 3. On-Demand Floating App-Aware 2x3 Shortcut Card (appears cleanly above the 5-icon dock ONLY when `⌘` is tapped!)
+        // 3. On-Demand Floating App-Aware 2x3 Shortcut Card (appears cleanly above the 6-icon dock ONLY when `⌘` is tapped!)
         AnimatedVisibility(
             visible = shortcutSheetOpen,
             enter = slideInVertically(initialOffsetY = { it / 3 }) + fadeIn(),

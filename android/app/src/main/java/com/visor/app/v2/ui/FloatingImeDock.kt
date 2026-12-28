@@ -93,7 +93,8 @@ fun FloatingImeDock(
     skydiveTarget: Boolean,
     focusTrigger: Long,
     onToggleTarget: () -> Unit,
-    onSendTextToMac: (String) -> Unit,
+    onOpenMac: () -> Unit,
+    onSendTextToMac: (String, Boolean) -> Unit,
     skyEngine: String,
     onSelectSky: (String) -> Unit,
     onSendTextToSkydive: (String) -> Boolean,
@@ -148,10 +149,7 @@ fun FloatingImeDock(
         if (skydiveTarget) {
             if (!onSendTextToSkydive(raw)) return
         } else {
-            onSendTextToMac(raw)
-            if (alsoSendEnter) {
-                onSendKey("return")
-            }
+            onSendTextToMac(raw, alsoSendEnter)
         }
         field = TextFieldValue(SENTINEL, selection = TextRange(SENTINEL.length))
         HybridHaptics.tick(context)
@@ -244,7 +242,7 @@ fun FloatingImeDock(
                 horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 Text(
-                    text = if (!skydiveTarget) "⌨ Mac 输入" else if (skyEngine == "mini") "🔴 MiniSky" else "🔴 OpenAI Sky",
+                    text = if (!skydiveTarget) "Mac" else if (skyEngine == "mini") "🔴 MiniSky" else "🔴 OpenAI Sky",
                     color = HybridColors.PureWhite,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium
@@ -327,6 +325,19 @@ fun FloatingImeDock(
                             .focusRequester(focusRequester)
                     )
                 }
+            }
+
+            if (!skydiveTarget) Box(
+                Modifier.height(32.dp).clip(RoundedCornerShape(8.dp))
+                    .background(HybridColors.ObsidianElevated)
+                    .clickable {
+                        keyboardController?.hide()
+                        HybridHaptics.tick(context)
+                        onOpenMac()
+                    }.padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("全键", color = HybridColors.AmberSignal, fontSize = 11.sp, maxLines = 1)
             }
 
             // Collapsible Mac shortcut strip toggle (`⌘`)

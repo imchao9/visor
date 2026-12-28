@@ -25,13 +25,13 @@ import java.util.UUID
 internal object DropQueue {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    suspend fun deliver(app: Context, input: DropInput, tile: Boolean, snapshot: android.content.ClipData? = null, onReady: (Boolean) -> Unit): String {
+    suspend fun deliver(app: Context, input: DropInput, tile: Boolean, prepared: LocalClipboardContent? = null, onReady: (Boolean) -> Unit): String {
         val prefs = PrefsStore(app)
         val api = VisorApi(prefs.serverUrl, prefs.apiKey, prefs.socks5Proxy)
         val selected = app.getSharedPreferences("visor_v2_ui", Context.MODE_PRIVATE).getString("drop_node", null)
         val files = input.streams.map(Uri::parse)
         val content = when {
-            tile -> ClipboardSyncHelper.readPhoneClipboard(app, snapshot = snapshot)
+            tile -> prepared ?: ClipboardSyncHelper.readPhoneClipboard(app)
             files.size == 1 -> {
                 val uri = files.single()
                 val mime = app.contentResolver.getType(uri).orEmpty()
@@ -52,7 +52,11 @@ internal object DropQueue {
             val request = content.request(id, false, false, open = !tile)
             api.pushClipboard(request).getOrThrow()
             ClipboardSyncHelper.markPushed(content.sha256)
-            return if (request.openUrl == null) "⚡ 已投送到 Mac" else "⚡ 已请求 Mac 打开网页"
+            return when {
+                tile -> "✓ 已送上 Mac"
+                request.openUrl != null -> "⚡ 已请求 Mac 打开网页"
+                else -> "⚡ 已投送到 Mac"
+            }
         }
         require(files.isNotEmpty())
         val repo = TransferRepository(app, api.rawOkHttpClient())
@@ -150,7 +154,7 @@ open class InstantDropActivity : Activity() {
                 }
                 val activity = owner.get()
                 if (activity != null && !activity.isFinishing && !activity.isDestroyed) activity.label.text = msg
-                else if (result.isFailure) Toast.makeText(app, msg, Toast.LENGTH_SHORT).show()
+                else if (result.isFailure || tile) Toast.makeText(app, msg, Toast.LENGTH_SHORT).show()
             }
         }
     }

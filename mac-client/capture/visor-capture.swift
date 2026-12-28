@@ -693,21 +693,6 @@ final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDelegate {
 
 // === Ultra-low-latency Native CoreGraphics Input Engine (<0.5ms per event!) ===
 
-private let macKeyMap: [String: CGKeyCode] = [
-    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
-    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
-    "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26,
-    "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35,
-    "enter": 36, "return": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
-    ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50, "grave": 50, "backtick": 50,
-    "backspace": 51, "delete": 51, "esc": 53, "escape": 53,
-    "caps": 57, "capslock": 57, "del": 117, "forwarddelete": 117,
-    "home": 115, "pageup": 116, "end": 119, "pagedown": 121,
-    "left": 123, "right": 124, "down": 125, "up": 126,
-    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
-    "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111
-]
-
 struct InputCmd: Decodable {
     let action: String
     let display: Int?
@@ -817,7 +802,8 @@ final class CoalescingInputQueue {
 }
 
 final class CGInputState {
-    var axTrusted: Bool = false
+    var wake = KeyboardWake()
+    var lastAXCheck = -Double.infinity
     var lastPos: CGPoint?
     var lastDisplay: Int = 0
     var lastEventTime: CFAbsoluteTime = 0
@@ -928,17 +914,23 @@ func executeCGInput(
     dx: Int32,
     keys: [String], text: String = ""
 ) -> String? {
-    if !state.axTrusted {
-        if AXIsProcessTrusted() {
-            state.axTrusted = true
-        } else {
+    let kind = action.lowercased()
+    let needsWake = ["click", "double_click", "right_click", "mouse_down", "hotkey", "press_key", "remote_text", "wake_screen"].contains(kind)
+    if needsWake, let problem = state.wake.prepare(explicit: kind == "wake_screen") {
+        return problem
+    }
+    // Revalidate every discrete input, and at least once per second while tracking.
+    let now = CFAbsoluteTimeGetCurrent()
+    if needsWake || now - state.lastAXCheck >= 1 {
+        guard AXIsProcessTrusted() else {
+            state.lastAXCheck = -Double.infinity
             let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
             return "NEED_ACCESSIBILITY: 请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选开启 Visor"
         }
+        state.lastAXCheck = now
     }
 
-    let now = CFAbsoluteTimeGetCurrent()
     let pt = CGPoint(x: x, y: y)
     let displayChanged = display > 0 && state.lastDisplay > 0 && display != state.lastDisplay
 
@@ -986,7 +978,7 @@ func executeCGInput(
     case "mouse_down":
         state.clearClickChain()
         state.resetDeltas()
-        activateWindowOwnerAt(pt)
+        if !state.wake.locked { activateWindowOwnerAt(pt) }
         warpCursorSmooth(pt)
         if let hover = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             hover.post(tap: .cghidEventTap)
@@ -1055,7 +1047,7 @@ func executeCGInput(
     case "click":
         state.resetDeltas()
         let frontPidBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        activateWindowOwnerAt(pt)
+        if !state.wake.locked { activateWindowOwnerAt(pt) }
         warpCursorSmooth(pt)
         // Always emit a mouseMoved hover event + brief settle before leftMouseDown so Electron/Chromium/
         // WKWebView/AppKit hit-test tracking areas register pointer entry even right after opening Remote Control.
@@ -1068,7 +1060,7 @@ func executeCGInput(
         state.lastLeftClickTime = now
         state.lastLeftClickState = 1
         // Give an app activated by the click time to focus the text field itself.
-        if let frontPidAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+        if !state.wake.locked, let frontPidAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier,
            frontPidBefore != frontPidAfter {
             usleep(18_000)
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPidAfter,
@@ -1080,7 +1072,7 @@ func executeCGInput(
 
     case "double_click":
         state.resetDeltas()
-        activateWindowOwnerAt(pt)
+        if !state.wake.locked { activateWindowOwnerAt(pt) }
         warpCursorSmooth(pt)
         if let hover = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             hover.post(tap: .cghidEventTap)
@@ -1102,7 +1094,7 @@ func executeCGInput(
     case "right_click":
         state.clearClickChain()
         state.resetDeltas()
-        activateWindowOwnerAt(pt)
+        if !state.wake.locked { activateWindowOwnerAt(pt) }
         warpCursorSmooth(pt)
         if let hover = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             hover.post(tap: .cghidEventTap)
@@ -1164,10 +1156,17 @@ func executeCGInput(
 
     case "skydive":
         return dispatchSky(src, mini: keys.first == "skydive_mini", text: text)
+    case "wake_screen":
+        return nil
+    case "remote_text":
+        state.clearClickChain()
+        return MacKeyboard.type(text)
+    case "press_key":
+        state.clearClickChain()
+        guard let stroke = MacKeyboard.chord(keys) else { return "Unsupported key combination" }
+        return MacKeyboard.post(stroke)
     case "hotkey":
         state.clearClickChain()
-        var flags: CGEventFlags = []
-        var mainKey = ""
         for raw in keys {
             let k = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             switch k {
@@ -1193,51 +1192,19 @@ func executeCGInput(
                     up.post(tap: .cghidEventTap)
                 }
                 return nil
-            case "cmd", "command", "meta": flags.insert(.maskCommand)
-            case "ctrl", "control": flags.insert(.maskControl)
-            case "alt", "opt", "option": flags.insert(.maskAlternate)
-            case "shift": flags.insert(.maskShift)
-            default: mainKey = k
+            default: break
             }
         }
+        guard let stroke = MacKeyboard.chord(keys) else { return "Unsupported key combination" }
         // Synthetic CGEvent ctrl+up often leaks into active editors instead of opening Mission Control; launch Mission Control natively!
-        if flags == .maskControl && mainKey == "up" {
+        if stroke.isMissionControlShortcut && !ConsoleState.current().locked {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             p.arguments = ["-a", "Mission Control"]
             try? p.run()
             return nil
         }
-        guard let code = macKeyMap[mainKey] else {
-            return "Unsupported key: \(mainKey)"
-        }
-        // Use isolated privateState for synthetic hotkeys AND explicitly release modifier flags
-        // so macOS HID state NEVER latches Command/Shift/Control/Option after a shortcut!
-        let hkSrc = CGEventSource(stateID: .privateState) ?? src
-        var modKeyCodes: [CGKeyCode] = []
-        if flags.contains(.maskCommand) { modKeyCodes.append(55) }
-        if flags.contains(.maskShift) { modKeyCodes.append(56) }
-        if flags.contains(.maskAlternate) { modKeyCodes.append(58) }
-        if flags.contains(.maskControl) { modKeyCodes.append(59) }
-
-        if let down = CGEvent(keyboardEventSource: hkSrc, virtualKey: code, keyDown: true),
-           let up = CGEvent(keyboardEventSource: hkSrc, virtualKey: code, keyDown: false) {
-            down.flags = flags
-            up.flags = flags
-            down.post(tap: .cghidEventTap)
-            usleep(12_000)
-            up.post(tap: .cghidEventTap)
-            if !modKeyCodes.isEmpty {
-                usleep(8_000)
-                for mc in modKeyCodes.reversed() {
-                    if let rel = CGEvent(keyboardEventSource: src, virtualKey: mc, keyDown: false) {
-                        rel.type = .flagsChanged
-                        rel.flags = []
-                        rel.post(tap: .cghidEventTap)
-                    }
-                }
-            }
-        }
+        return MacKeyboard.post(stroke)
 
     default:
         return "Unknown input action: \(action)"
@@ -1656,7 +1623,7 @@ func runPersistentInputDaemon() -> Never {
         }
         if let err = err {
             writeReply("ERR:\(err)\n")
-        } else if cmd.action == "click" || cmd.action == "double_click" {
+        } else if !state.wake.locked && (cmd.action == "click" || cmd.action == "double_click") {
             usleep(85_000)
             let clickPt = CGPoint(x: cmd.x ?? 0, y: cmd.y ?? 0)
             writeReply(isFocusedElementTextInput(at: clickPt) ? "OK:TEXT\n" : "OK:NONE\n")
